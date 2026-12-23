@@ -10,6 +10,9 @@ use std::collections::VecDeque;
 pub const DEPTH: u64 = 2000;
 /// Separación entre puntos de control.
 pub const INTERVAL: u64 = 64;
+/// Puntos de control como máximo. Solo se alcanza con muchísimas entradas externas seguidas;
+/// entonces se acorta la historia disponible.
+const MAX_POINTS: usize = 128;
 
 #[derive(Clone)]
 pub struct History<T> {
@@ -31,8 +34,24 @@ impl<T: Clone> History<T> {
             return;
         }
         self.points.push_back((tick, state.clone()));
+        self.trim(tick);
+    }
+
+    /// Fija el estado de `tick` tras un cambio ajeno a la simulación, que re-ejecutar desde un
+    /// punto anterior no reproduciría.
+    pub fn mark(&mut self, tick: u64, state: &T) {
+        while self.points.back().is_some_and(|(t, _)| *t >= tick) {
+            self.points.pop_back();
+        }
+        self.points.push_back((tick, state.clone()));
+        self.trim(tick);
+    }
+
+    fn trim(&mut self, tick: u64) {
         // Se conserva un punto en o antes de `tick - DEPTH`.
-        while self.points.get(1).is_some_and(|(t, _)| t + DEPTH <= tick) {
+        while self.points.len() > MAX_POINTS
+            || self.points.get(1).is_some_and(|(t, _)| t + DEPTH <= tick)
+        {
             self.points.pop_front();
         }
     }

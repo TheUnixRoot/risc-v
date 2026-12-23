@@ -10,6 +10,7 @@ use crate::pipeline::{Pipeline, PipelineView};
 use crate::program::Program;
 use crate::single_cycle::SingleCycle;
 use crate::snapshot::History;
+use crate::soc::{Soc, SocView};
 use serde::Serialize;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -126,7 +127,13 @@ impl Simulator {
 
     /// Vuelve al estado inicial del programa. Conserva los breakpoints.
     pub fn reset(&mut self) {
+        // Los interruptores y los botones son físicos: un reinicio no los mueve.
+        let soc = &self.engine.arch().sys.soc;
+        let (switches, buttons) = (soc.switches(), soc.buttons());
         self.engine = Engine::new(&self.program, &self.config);
+        let soc = &mut self.engine.arch_mut().sys.soc;
+        soc.set_switches(switches);
+        soc.set_buttons(buttons);
         self.history = History::new(&self.engine);
         self.tick = 0;
         self.pending.clear();
@@ -230,6 +237,15 @@ impl Simulator {
         Some(pc)
     }
 
+    /// Aplica una entrada externa (botones, UART, interruptores) entre dos ticks.
+    ///
+    /// Queda registrada en el historial: volver a un punto posterior la conserva.
+    pub fn with_soc<T>(&mut self, f: impl FnOnce(&mut Soc) -> T) -> T {
+        let out = f(&mut self.engine.arch_mut().sys.soc);
+        self.history.mark(self.tick, &self.engine);
+        out
+    }
+
     /// Vuelca L1D a RAM (para comparar el estado final de la memoria).
     pub fn flush_caches(&mut self) {
         self.engine.arch_mut().sys.flush();
@@ -289,6 +305,7 @@ impl Simulator {
             },
             recent_writes: arch.sys.recent_writes().copied().collect(),
             breakpoints: self.breakpoints.iter().copied().collect(),
+            soc: arch.sys.soc.view(),
         }
     }
 
@@ -341,4 +358,6 @@ pub struct StateView {
     pub console: ConsoleView,
     pub recent_writes: Vec<WriteRecord>,
     pub breakpoints: Vec<u32>,
+    /// Periféricos.
+    pub soc: SocView,
 }

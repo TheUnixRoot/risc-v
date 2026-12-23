@@ -17,3 +17,4 @@ pub mod program;
 pub mod simulator;
 pub mod single_cycle;
 pub mod snapshot;
+pub mod soc;

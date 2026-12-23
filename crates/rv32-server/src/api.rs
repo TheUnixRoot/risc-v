@@ -263,7 +263,7 @@ fn read_memory(s: &Session, addr: u32, len: u32) -> MemoryBlock {
     let mapped = (0..len)
         .map(|i| {
             let a = addr.wrapping_add(i);
-            if arch.sys.ram.segment_at(a).is_some() {
+            if arch.sys.is_mapped(a) {
                 '1'
             } else {
                 '0'

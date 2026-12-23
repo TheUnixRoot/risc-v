@@ -320,8 +320,8 @@ impl Pipeline {
                 } else {
                     AccessKind::Load
                 };
-                let ram = &self.arch.sys.ram;
-                ram.check(m.result, i.op.access_width(), kind).is_err()
+                let sys = &self.arch.sys;
+                sys.check(m.result, i.op.access_width(), kind).is_err()
             })
     }
 
@@ -337,6 +337,7 @@ impl Pipeline {
         if self.arch.halt.is_some() {
             return;
         }
+        self.arch.sys.soc.now = self.arch.cycle;
         self.arch.cycle += 1;
         self.arch.reg_write = None;
         self.arch.ebreak = false;
@@ -357,6 +358,7 @@ impl Pipeline {
             self.freeze(wb_forward);
         }
         self.record_gantt();
+        self.arch.sys.soc.now = self.arch.cycle;
     }
 
     // --- WB ---------------------------------------------------------------

@@ -12,6 +12,14 @@
 - [x] H6 · Docker, cruzado Windows y CI
 - [x] H7 · Verificación integral, README, DONE.flag
 
+### Ronda 2 · v2.0 «SoC Edition»
+- [x] H8 · Bus MMIO y periféricos (`soc.rs`): CLINT, framebuffer 64×64, entrada, UART, GPIO, PRNG
+- [ ] H9 · Modo máquina: CSR, `mret`, `wfi`, excepciones e interrupciones precisas en los dos motores
+- [ ] H10 · Caché L2 unificada, AMAT y coherencia L1D→L2→RAM
+- [ ] H11 · Ráfagas (`/api/run-burst`), framebuffer compacto y endpoints `/api/soc/*`
+- [ ] H12 · Pestaña «SoC & Pantalla 64×64», L2 en la interfaz y ejemplos 07–10
+- [ ] H13 · Verificación integral v2, Docker, README y `DONE_V2.flag`
+
 ## Decisiones de diseño
 - **Mapa de memoria** (ensamblador): text `0x00400000` (solo lectura), data `0x10000000`, heap a continuación, pila hasta `0x80000000`. Los ELF usan sus propios `PT_LOAD`.
 - **Cachés con datos reales**: en write-back la RAM queda obsoleta hasta el desalojo/flush; la vista de memoria de la UI es la coherente.
@@ -26,3 +34,11 @@
 - **Otras webs**: los POST con `Sec-Fetch-Site` u `Origin` ajenos se rechazan (403).
 - **RARS frente a GNU as**: donde discrepan manda RARS en lo que solo existe en RARS (`.eqv`, `.align` tras etiqueta, listas sin comas); la precedencia de expresiones es la de C, como Ripes.
 - **Interfaz**: las acciones pasan por una cola (`action`/`exclusive` en `main.js`), y el fuente se guarda en `sessionStorage` para recuperar la sesión si el servidor se reinicia.
+
+### Decisiones de la v2
+- **MMIO**: ventanas en `0x0200_0000` (CLINT) y `0x4000_0000`–`0x4004_FFFF`; no tocan ninguna región de RAM de la v1. Si un ELF carga un segmento sobre una ventana, manda el ELF y ese periférico se desactiva.
+- **MMIO nunca pasa por las cachés** y sus efectos ocurren en MEM. WB se evalúa antes que MEM en cada ciclo, así que una instrucción anulada por una excepción o interrupción anterior no llega a tocar el bus.
+- **Tiempo del SoC**: `mtime = ciclos + desplazamiento`; la CSR `time` lee lo mismo.
+- **Interrupciones** en la frontera de WB: la instrucción de WB se retira, `mepc` es la siguiente y se vacía lo más joven. Si MEM tiene un acceso a medias (fallo de caché), se espera a que termine.
+- **`mtvec == 0`** significa «sin manejador»: las excepciones detienen el programa y `ecall` es el de RARS, como en la v1. `ebreak` siempre es del depurador.
+- **Entradas externas e historial**: cada entrada (botón, UART, interruptor) crea un punto de control, porque la re-ejecución solo es determinista entre entradas.

@@ -43,6 +43,7 @@ impl SingleCycle {
         self.arch.reg_write = None;
         self.arch.ebreak = false;
         let elapsed = self.arch.cycle;
+        self.arch.sys.soc.now = elapsed;
         self.arch.cycle += 1;
         let pc = self.pc;
         let mut raw = 0;
@@ -58,6 +59,7 @@ impl SingleCycle {
         }
         let stall = self.icache_stalls - icache + self.dcache_stalls - dcache;
         self.arch.cycle += stall;
+        self.arch.sys.soc.now = self.arch.cycle;
         self.last = Some(Executed {
             pc,
             raw,

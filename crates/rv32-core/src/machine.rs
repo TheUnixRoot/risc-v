@@ -194,8 +194,10 @@ impl Arch {
             return Err(illegal);
         }
         let old = match i.csr {
-            0xC00 | 0xC01 => elapsed as u32,
-            0xC80 | 0xC81 => (elapsed >> 32) as u32,
+            0xC00 => elapsed as u32,
+            0xC80 => (elapsed >> 32) as u32,
+            0xC01 => self.sys.soc.mtime() as u32,
+            0xC81 => (self.sys.soc.mtime() >> 32) as u32,
             0xC02 => self.instret as u32,
             0xC82 => (self.instret >> 32) as u32,
             0x340 => self.mscratch,

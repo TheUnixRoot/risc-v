@@ -10,6 +10,7 @@
 
 use crate::config::{CacheConfig, Replacement, WritePolicy};
 use crate::memory::{AccessKind, MemFault, Memory};
+use crate::soc::Soc;
 use serde::Serialize;
 use std::collections::VecDeque;
 
@@ -343,10 +344,11 @@ pub struct WriteRecord {
 
 const WRITE_LOG: usize = 32;
 
-/// RAM + L1I + L1D: todo acceso del procesador pasa por aquí.
+/// RAM + cachés + periféricos: todo acceso del procesador pasa por aquí.
 #[derive(Clone)]
 pub struct MemorySystem {
     pub ram: Memory,
+    pub soc: Soc,
     l1i: Option<Cache>,
     l1d: Option<Cache>,
     writes: VecDeque<WriteRecord>,
@@ -356,6 +358,7 @@ impl MemorySystem {
     pub fn new(ram: Memory, l1i: &CacheConfig, l1d: &CacheConfig) -> Self {
         let make = |c: &CacheConfig| c.enabled.then(|| Cache::new(c.clone()));
         MemorySystem {
+            soc: Soc::new(ram.segments()),
             ram,
             l1i: make(l1i),
             l1d: make(l1d),
@@ -388,9 +391,27 @@ impl MemorySystem {
         ))
     }
 
+    /// Comprueba una carga o un almacenamiento, sea en RAM o en un periférico.
+    pub fn check(&self, addr: u32, width: u32, access: AccessKind) -> Result<(), MemFault> {
+        if self.soc.claims(addr) {
+            self.soc.check(addr, width, access)
+        } else {
+            self.ram.check(addr, width, access)
+        }
+    }
+
+    /// ¿Hay algo en `addr`, sea memoria o un periférico?
+    pub fn is_mapped(&self, addr: u32) -> bool {
+        self.ram.segment_at(addr).is_some()
+            || self.soc.claims(addr) && self.soc.check(addr, 1, AccessKind::Load).is_ok()
+    }
+
     /// Lee `width` bytes (sin extender el signo).
     pub fn load(&mut self, addr: u32, width: u32, cycle: u64) -> Result<(u32, u32), MemFault> {
-        self.ram.check(addr, width, AccessKind::Load)?;
+        self.check(addr, width, AccessKind::Load)?;
+        if self.soc.claims(addr) {
+            return Ok((self.soc.read(addr, width), 0));
+        }
         Ok(Self::read(
             &mut self.ram,
             self.l1d.as_mut(),
@@ -434,8 +455,13 @@ impl MemorySystem {
         value: u32,
         cycle: u64,
     ) -> Result<u32, MemFault> {
-        self.ram.check(addr, width, AccessKind::Store)?;
+        self.check(addr, width, AccessKind::Store)?;
         let old = self.peek(addr, width);
+        if self.soc.claims(addr) {
+            self.soc.write(addr, width, value);
+            self.log_write(cycle, addr, width, old, value);
+            return Ok(0);
+        }
         let buf = value.to_le_bytes();
         let bytes = &buf[..width as usize];
         let mut stall = 0;
@@ -451,6 +477,11 @@ impl MemorySystem {
                 }
             }
         }
+        self.log_write(cycle, addr, width, old, value);
+        Ok(stall)
+    }
+
+    fn log_write(&mut self, cycle: u64, addr: u32, width: u32, old: u32, value: u32) {
         if self.writes.len() == WRITE_LOG {
             self.writes.pop_front();
         }
@@ -459,9 +490,8 @@ impl MemorySystem {
             addr,
             width,
             old,
-            new: self.peek(addr, width),
+            new: value & (u32::MAX >> (32 - 8 * width)),
         });
-        Ok(stall)
     }
 
     /// Valor arquitectónico (coherente con L1D) sin alterar cachés ni estadísticas.
@@ -473,11 +503,12 @@ impl MemorySystem {
 
     pub fn peek_bytes(&self, addr: u32, out: &mut [u8]) {
         self.ram.read_bytes(addr, out);
-        if let Some(c) = &self.l1d {
-            for (i, b) in out.iter_mut().enumerate() {
-                if let Some(v) = c.peek(addr.wrapping_add(i as u32)) {
-                    *b = v;
-                }
+        for (i, b) in out.iter_mut().enumerate() {
+            let a = addr.wrapping_add(i as u32);
+            if self.soc.claims(a) {
+                *b = self.soc.peek_byte(a);
+            } else if let Some(v) = self.l1d.as_ref().and_then(|c| c.peek(a)) {
+                *b = v;
             }
         }
     }

@@ -7,7 +7,8 @@ const ROWS = 32;
 const LEN = COLS * ROWS;
 
 export class MemoryView {
-  constructor(root) {
+  constructor(root, { onLost }) {
+    this.onLost = onLost;
     this.addr = 0x10000000;
     this.input = h('input', { type: 'text', placeholder: '0x10000000', 'aria-label': 'Dirección hexadecimal', spellcheck: false });
     this.jumps = h('span', { class: 'group' });
@@ -29,6 +30,7 @@ export class MemoryView {
   }
 
   setProgram(program) {
+    this.programId = program.program_id;
     const at = (kind) => program.segments.find((x) => x.kind === kind)?.base;
     const jumps = [['.text', at('text')], ['.data', at('data')], ['heap', at('heap')]];
     this.jumps.replaceChildren(
@@ -77,6 +79,10 @@ export class MemoryView {
       return;
     }
     if (ticket !== this.ticket) return; // ha llegado tarde: ya hay otra petición
+    if (m.program_id !== this.programId) {
+      this.onLost();
+      return;
+    }
     this.last = m;
     const written = new Map();
     for (const w of m.recent_writes) {

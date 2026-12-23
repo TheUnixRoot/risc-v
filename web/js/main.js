@@ -1,6 +1,6 @@
 // Punto de entrada: conecta los controles con la API y reparte el estado entre las vistas.
 import { $, h, hex, store, toast } from './util.js';
-import { api, ApiError } from './api.js';
+import { api, ApiError, openSession } from './api.js';
 import { Editor } from './editor.js';
 import { Listing } from './listing.js';
 import { PipelineView } from './pipeline.js';
@@ -18,18 +18,29 @@ let examples = [];
 let changed = new Set();
 /** Ciclo mostrado antes del último avance: lo posterior se resalta como nuevo. */
 let since = 0;
-let running = false;
-let busy = false;
 let tab = 'pipeline';
+/** Último código ensamblado con éxito: sirve para rehacer la sesión si el servidor la pierde. */
+let assembled = null;
+let chosen = ''; // ejemplo seleccionado
+
+// Las operaciones contra el servidor van en cola, de una en una.
+let queue = Promise.resolve();
+let busy = 0;
+
+let running = false;
+let runner = Promise.resolve(); // termina cuando el bucle de ejecución se ha detenido
+let wake = null; // interrumpe la espera entre dos ciclos animados
 
 const editor = new Editor({ onChange: () => { setDirty(true); store.set('rv32.source', editor.value); } });
-const listing = new Listing({ onToggle: toggleBreakpoint, onSelect: (ins) => ins.line && editor.reveal(ins.line) });
+const listing = new Listing({ onToggle: (pc) => toggleBreakpoint(pc), onSelect: (ins) => ins.line && editor.reveal(ins.line) });
 const out = new Console();
 const views = {
   pipeline: new PipelineView($('view-pipeline')),
   gantt: new GanttView($('view-gantt')),
-  cache: new CacheView($('view-cache'), { onEnable: (key) => action(() => configure({ [key]: { enabled: true } })) }),
-  memory: new MemoryView($('view-memory')),
+  cache: new CacheView($('view-cache'), { onEnable: (key) => exclusive(() => configure({ [key]: { enabled: true } })) }),
+  memory: new MemoryView($('view-memory'), {
+    onLost: () => action(async () => applyState(await api.state())),
+  }),
 };
 
 // --- Estado ------------------------------------------------------------------
@@ -41,6 +52,7 @@ function applyState(next, { forward = false } = {}) {
   if (next.register_write) changed.add(next.register_write.reg);
   since = forward && state ? state.cycle : next.cycle - 1;
   state = next;
+  store.set('rv32.config', JSON.stringify(next.config));
   render();
 }
 
@@ -51,7 +63,7 @@ class SessionLost extends ApiError {
 function setProgram(p) {
   program = p;
   store.set('rv32.program', String(p.program_id));
-  store.set('rv32.name', p.name);
+  if (p.kind === 'asm') store.set('rv32.name', p.name);
   $('file-name').textContent = p.kind === 'elf' ? `en marcha: ${p.name} (ELF)` : p.name;
   $('file-name').title = $('file-name').textContent;
   listing.setProgram(p);
@@ -105,15 +117,12 @@ function renderTab() {
 }
 
 function renderControls() {
-  const halted = Boolean(state?.halt);
-  const idle = !busy && !running && state;
-  $('btn-step').disabled = !idle || halted;
-  $('btn-back').disabled = !idle || !state.can_step_back;
-  $('btn-reset').disabled = !state;
-  $('btn-run').disabled = !state || (halted && !running);
+  const off = { step: !state || running || state.halt, back: running || !state?.can_step_back, run: !state || (state.halt && !running), reset: !state };
+  // aria-disabled y no disabled: un botón deshabilitado perdería el foco del teclado.
+  for (const [id, v] of Object.entries(off)) $(`btn-${id}`).setAttribute('aria-disabled', String(Boolean(v)));
   $('btn-run').classList.toggle('running', running);
   $('run-label').textContent = running ? 'Pausar' : 'Ejecutar';
-  for (const id of ['btn-assemble', 'btn-elf', 'example', 'btn-config']) $(id).disabled = !idle;
+  document.body.setAttribute('aria-busy', String(busy > 0));
 }
 
 function setStatus(kind, text) {
@@ -144,27 +153,35 @@ function showProblems(list) {
 
 // --- Acciones ----------------------------------------------------------------
 
-/** Ejecuta una operación contra el servidor, de una en una. */
-async function action(fn) {
-  if (busy) return;
-  busy = true;
+/** Encola una operación. Los errores se muestran al usuario; la promesa nunca falla. */
+function action(fn) {
+  busy++;
   renderControls();
-  try {
-    await fn();
-  } catch (e) {
-    await fail(e);
-  } finally {
-    busy = false;
+  queue = queue.then(fn).catch(fail).finally(() => {
+    busy--;
     renderControls();
-  }
+  });
+  return queue;
+}
+
+/** Como `action`, pero antes detiene la ejecución continua. */
+function exclusive(fn) {
+  const stopped = pause();
+  return action(async () => {
+    await stopped;
+    await fn();
+  });
 }
 
 async function fail(e) {
   running = false;
   if (e instanceof SessionLost) {
-    toast(`${e.message} Se vuelve a cargar el programa.`, 'error');
-    await recover();
-    return;
+    try {
+      await recover(state.config);
+      return;
+    } catch (again) {
+      e = again;
+    }
   }
   if (!(e instanceof ApiError)) console.error(e);
   toast(e.message, 'error');
@@ -172,40 +189,46 @@ async function fail(e) {
   else setStatus('error', e.message);
 }
 
-async function recover() {
-  try {
-    const config = state?.config;
-    if (program?.kind === 'asm') {
-      loaded(await api.loadAsm(editor.value, program.name, config));
-      setDirty(false);
-    } else loaded({ program: await api.program(), state: await api.state() });
-    describeState();
-  } catch (e) {
-    toast(e.message, 'error');
-  }
+/** Rehace la sesión perdida con lo último que se ensambló, sin tocar el editor. */
+async function recover(config) {
+  const wasElf = program.kind === 'elf';
+  const breakpoints = wasElf ? [] : state.breakpoints;
+  const name = store.get('rv32.name') ?? 'programa.s';
+  const res = await api.loadAsm(assembled ?? examples[0].source, name, config);
+  if (breakpoints.length) res.state.breakpoints = (await api.breakpoints(breakpoints)).breakpoints;
+  loaded(res);
+  describeState();
+  toast(wasElf
+    ? 'El servidor perdió esta sesión y con ella el ELF: vuelve a subirlo.'
+    : 'El servidor perdió esta sesión. El programa se ha vuelto a cargar desde el principio.', 'error');
 }
 
-async function assemble(name = program?.kind === 'asm' ? program.name : 'programa.s', config = null) {
-  // Los breakpoints siguen a su línea aunque cambien las direcciones.
+async function assemble(name = store.get('rv32.name') ?? 'programa.s', config = null) {
+  const source = editor.value;
+  // Los breakpoints siguen a su línea aunque se haya movido al editar.
   const lines = new Set(program?.kind === 'asm'
     ? program.listing.filter((i) => state.breakpoints.includes(i.pc) && i.line).map((i) => i.line) : []);
+  const origin = [...editor.origin];
   let res;
   try {
-    res = await api.loadAsm(editor.value, name, config);
+    res = await api.loadAsm(source, name, config);
   } catch (e) {
     if (!e.diagnostics?.length) throw e;
-    showProblems(e.diagnostics);
-    editor.reveal(e.diagnostics[0].line);
+    if (editor.value === source) {
+      showProblems(e.diagnostics);
+      editor.reveal(e.diagnostics[0].line);
+    }
     setStatus('error', e.diagnostics.length === 1 ? 'Hay 1 error de ensamblado' : `Hay ${e.diagnostics.length} errores de ensamblado`);
     return;
   }
-  showProblems([]);
-  setDirty(false);
-  store.set('rv32.source', editor.value);
-  store.set('rv32.assembled', editor.value);
   const pcs = [];
-  for (const i of res.program.listing) if (lines.delete(i.line)) pcs.push(i.pc);
+  for (const i of res.program.listing) if (i.line && lines.delete(origin[i.line - 1])) pcs.push(i.pc);
   if (pcs.length) res.state.breakpoints = (await api.breakpoints(pcs)).breakpoints;
+  assembled = source;
+  store.set('rv32.assembled', source);
+  editor.markAssembled(source);
+  showProblems([]);
+  setDirty(editor.value !== source);
   loaded(res);
   describeState();
 }
@@ -213,83 +236,110 @@ async function assemble(name = program?.kind === 'asm' ? program.name : 'program
 async function loadExample(id) {
   const e = examples.find((x) => x.id === id);
   if (!e) return;
-  if (!$('dirty').hidden && !confirm('El código tiene cambios sin ensamblar. ¿Sustituirlo por el ejemplo?')) {
-    $('example').value = '';
+  const mine = editor.value.trim() && !examples.some((x) => x.source === editor.value);
+  if (mine && !confirm('El ejemplo sustituirá el código que has escrito. ¿Continuar?')) {
+    $('example').value = chosen;
     return;
   }
   const before = summary(state.config);
   state.breakpoints = [];
   editor.value = e.source;
+  store.set('rv32.source', e.source);
+  chosen = id;
   await assemble(`${e.id}.s`, e.recommended);
   if (summary(state.config) !== before) toast(`Hardware ajustado para este ejemplo: ${summary(state.config)}`);
 }
 
 async function configure(patch) {
   const res = await api.config(patch);
+  if (res.state.program_id !== program.program_id) {
+    await recover({ ...state.config, ...patch, l1i: { ...state.config.l1i, ...patch.l1i }, l1d: { ...state.config.l1d, ...patch.l1d } });
+    return;
+  }
   applyState(res.state);
   describeState();
 }
 
-async function toggleBreakpoint(pc) {
-  if (running) return;
-  await action(async () => {
-    const set = new Set(state.breakpoints);
-    if (!set.delete(pc)) set.add(pc);
-    state.breakpoints = (await api.breakpoints([...set])).breakpoints;
-    listing.update(stagesByPc(), new Set(state.breakpoints), !state.pipeline);
-  });
-}
+const toggleBreakpoint = (pc) => action(async () => {
+  const set = new Set(state.breakpoints);
+  if (!set.delete(pc)) set.add(pc);
+  const res = await api.breakpoints([...set]);
+  if (res.program_id !== program.program_id) throw new SessionLost();
+  state.breakpoints = res.breakpoints;
+  listing.update(stagesByPc(), new Set(state.breakpoints), !state.pipeline);
+});
 
-const step = () => state && !state.halt && !running && action(async () => {
+// Con F10 mantenido, las repeticiones que llegan con otra petición en curso se descartan.
+const step = () => state && !state.halt && !running && !busy && action(async () => {
   applyState((await api.step()).state, { forward: true });
   describeState();
 });
-const stepBack = () => state?.can_step_back && !running && action(async () => {
+const stepBack = () => state?.can_step_back && !running && !busy && action(async () => {
   applyState((await api.stepBack()).state);
   describeState();
 });
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((resolve) => {
+  wake = resolve;
+  setTimeout(resolve, ms);
+});
 
-async function run() {
-  if (running || busy || !state || state.halt) return;
-  running = true;
-  renderControls();
+async function runLoop() {
+  if (!running) return;
   setStatus('running', 'Ejecutando…');
   let stop = null;
   try {
-    while (running) {
+    while (running && stop === null) {
       const speed = Number($('speed').value);
       const started = performance.now();
       const res = await api.run(speed ? 1 : RUN_CHUNK);
-      if (!running) { applyState(res.state, { forward: true }); break; }
       applyState(res.state, { forward: true });
-      stop = res.stop;
-      if (stop.reason !== 'max_cycles') break;
-      if (speed) await sleep(Math.max(0, 1000 / speed - (performance.now() - started)));
-      else await sleep(0);
+      if (res.stop.reason !== 'max_cycles') stop = res.stop;
+      else if (running) await sleep(speed ? Math.max(0, 1000 / speed - (performance.now() - started)) : 0);
     }
     running = false;
     describeState(stop);
   } catch (e) {
     await fail(e);
   }
-  running = false;
   renderControls();
 }
 
-const toggleRun = () => { if (running) running = false; else run(); };
+function run() {
+  if (running || busy || !state || state.halt) return;
+  running = true;
+  renderControls();
+  // Encadenado al anterior: pausar y reanudar deprisa nunca deja dos bucles a la vez.
+  runner = runner.then(runLoop);
+}
 
-async function reset() {
-  if (running) {
-    running = false;
-    while (busy) await sleep(5);
-    await sleep(0);
-  }
-  await action(async () => {
-    applyState((await api.reset()).state);
-    describeState();
+function pause() {
+  running = false;
+  wake?.();
+  renderControls();
+  return runner;
+}
+
+const toggleRun = () => (running ? pause() : run());
+
+const reset = () => state && exclusive(async () => {
+  applyState((await api.reset()).state);
+  describeState();
+});
+
+const requestAssemble = () => state && exclusive(() => assemble());
+
+/** Aplica la configuración del diálogo; los valores rechazados se devuelven como error. */
+async function applyConfig(patch) {
+  let rejected = null;
+  await exclusive(async () => {
+    try {
+      await configure(patch);
+    } catch (e) {
+      rejected = e;
+    }
   });
+  if (rejected) throw rejected;
 }
 
 // --- Controles -----------------------------------------------------------------
@@ -307,24 +357,24 @@ function selectTab(name, focus = false) {
 }
 
 function bind() {
-  $('btn-assemble').addEventListener('click', () => action(() => assemble()));
+  $('btn-assemble').addEventListener('click', requestAssemble);
   $('btn-step').addEventListener('click', step);
   $('btn-back').addEventListener('click', stepBack);
   $('btn-run').addEventListener('click', toggleRun);
   $('btn-reset').addEventListener('click', reset);
-  $('btn-config').addEventListener('click', () => openConfig(state.config, configure));
-  $('example').addEventListener('change', (e) => action(() => loadExample(e.target.value)));
+  $('btn-config').addEventListener('click', () => state && openConfig(state.config, applyConfig));
+  $('example').addEventListener('change', (e) => exclusive(() => loadExample(e.target.value)));
   $('reg-format').addEventListener('change', () => state && renderRegisters(state, changed));
   $('btn-elf').addEventListener('click', () => $('file-elf').click());
   $('file-elf').addEventListener('change', (e) => {
     const [file] = e.target.files;
     e.target.value = '';
     if (!file) return;
-    action(async () => {
+    exclusive(async () => {
       loaded(await api.loadElf(file));
       showProblems([]);
       setDirty(false);
-      $('example').value = '';
+      $('example').value = chosen = '';
       describeState();
       toast(`Cargado ${file.name}: ${program.listing.length} instrucciones.`);
     });
@@ -343,7 +393,7 @@ function bind() {
     if ($('config-dialog').open) return;
     const action_ = e.key === 'F10' ? (e.shiftKey ? stepBack : step)
       : e.key === 'F5' && !e.ctrlKey && !e.shiftKey ? toggleRun
-        : e.key === 'Enter' && (e.ctrlKey || e.metaKey) ? () => !running && action(() => assemble()) : null;
+        : e.key === 'Enter' && (e.ctrlKey || e.metaKey) ? requestAssemble : null;
     if (action_) { e.preventDefault(); action_(); }
   });
 
@@ -366,26 +416,39 @@ function bind() {
 async function start() {
   bind();
   try {
+    await openSession();
     examples = (await api.examples()).examples;
     $('example').append(h('option', { value: '', disabled: true }, 'Elige un ejemplo…'),
       ...examples.map((e) => h('option', { value: e.id, title: e.description }, `${e.id.slice(0, 2)} · ${e.title}`)));
-    const [current, first] = [await api.state(), examples[0]];
-    // Al recargar la página se recupera la sesión tal como estaba.
-    const saved = store.get('rv32.program') === String(current.program_id) ? store.get('rv32.source') : null;
-    editor.value = saved ?? first.source;
-    if (saved != null) {
+
+    const saved = { source: store.get('rv32.source'), assembled: store.get('rv32.assembled'), name: store.get('rv32.name'), id: store.get('rv32.program') };
+    let config = null;
+    try { config = JSON.parse(store.get('rv32.config')); } catch { /* se usa la del servidor */ }
+    const current = await api.state();
+    const resumed = saved.source != null && saved.id === String(current.program_id);
+
+    if (saved.source == null) {
+      editor.value = examples[0].source;
+      state = current;
+      await assemble(`${examples[0].id}.s`);
+      store.set('rv32.source', editor.value);
+    } else {
+      // Al recargar se recupera la sesión y, si el servidor ya no la tiene, al menos el código.
+      assembled = saved.assembled;
+      editor.value = saved.assembled ?? saved.source;
+      if (saved.assembled != null) editor.markAssembled(saved.assembled);
+      editor.value = saved.source;
       setProgram(await api.program());
       applyState(current);
-      $('example').value = examples.find((e) => `${e.id}.s` === program.name)?.id ?? '';
-      if (program.kind === 'asm') {
-        setDirty(store.get('rv32.assembled') !== saved);
+      if (resumed) setDirty(saved.assembled !== saved.source);
+      else {
+        setDirty(true);
+        await assemble(saved.name ?? 'programa.s', config);
       }
-      describeState();
-    } else {
-      state = current;
-      $('example').value = first.id;
-      await assemble(`${first.id}.s`);
     }
+    if (program.kind === 'asm') chosen = examples.find((e) => `${e.id}.s` === program.name)?.id ?? '';
+    $('example').value = chosen;
+    if ($('problems').hidden) describeState();
   } catch (e) {
     await fail(e);
   }

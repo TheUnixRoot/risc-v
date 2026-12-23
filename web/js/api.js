@@ -1,16 +1,31 @@
 // Cliente de la API REST. Cada pestaña del navegador tiene su propia sesión en el servidor.
 import { store } from './util.js';
 
-function sessionId() {
+let session = null;
+
+// crypto.randomUUID solo existe en contextos seguros; getRandomValues, siempre.
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+/**
+ * Elige la sesión de esta pestaña. Al duplicar una pestaña el navegador copia también su
+ * sessionStorage: si otra ya usa la sesión guardada, esta empieza una nueva.
+ */
+export async function openSession() {
   let id = store.get('rv32.session');
-  if (!id) {
-    // crypto.randomUUID solo existe en contextos seguros; getRandomValues, siempre.
-    id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
-    store.set('rv32.session', id);
+  const channel = 'BroadcastChannel' in window ? new BroadcastChannel('rv32-studio') : null;
+  if (id && channel) {
+    const taken = await new Promise((resolve) => {
+      channel.onmessage = (e) => e.data.inUse === id && resolve(true);
+      channel.postMessage({ ask: id });
+      setTimeout(() => resolve(false), 120);
+    });
+    if (taken) id = null;
   }
-  return id;
+  id ??= newId();
+  store.set('rv32.session', id);
+  session = id;
+  if (channel) channel.onmessage = (e) => e.data.ask === id && channel.postMessage({ inUse: id });
 }
-const SESSION = sessionId();
 
 export class ApiError extends Error {
   constructor(message, diagnostics = []) {
@@ -22,7 +37,7 @@ export class ApiError extends Error {
 async function call(method, path, body, headers = {}) {
   let res;
   try {
-    res = await fetch('/api' + path, { method, body, headers: { 'X-Session-Id': SESSION, ...headers } });
+    res = await fetch('/api' + path, { method, body, headers: { 'X-Session-Id': session, ...headers } });
   } catch {
     throw new ApiError('No hay conexión con el servidor. ¿Sigue en marcha rv32-studio?');
   }

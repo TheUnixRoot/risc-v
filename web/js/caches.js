@@ -21,7 +21,19 @@ export class CacheView {
 
   update(state) {
     this.state = state;
+    // Al repintar se conservan el foco y el desplazamiento de cada tabla.
+    const focus = document.activeElement?.dataset?.focus;
+    const scroll = [...this.box.querySelectorAll('.sets')].map((e) => [e.dataset.focus, e.scrollTop, e.scrollLeft]);
     this.box.replaceChildren(this.card('l1i', 'L1I', 'instrucciones'), this.card('l1d', 'L1D', 'datos'));
+    const find = (id) => this.box.querySelector(`[data-focus="${id}"]`);
+    for (const [id, top, left] of scroll) {
+      const el = find(id);
+      if (el) { el.scrollTop = top; el.scrollLeft = left; }
+    }
+    if (focus) {
+      const same = find(focus);
+      (same && !same.disabled ? same : find(focus.replace(/-\w+$/, '-sets')))?.focus({ preventScroll: true });
+    }
   }
 
   card(key, name, what) {
@@ -98,10 +110,10 @@ export class CacheView {
     }
     const go = (d) => { this.page[key] = page + d; this.update(this.state); };
     return h('div', {},
-      h('div', { class: 'sets', tabindex: 0 }, h('table', {}, h('thead', {}, head), h('tbody', {}, rows))),
+      h('div', { class: 'sets', tabindex: 0, 'data-focus': `${key}-sets` }, h('table', {}, h('thead', {}, head), h('tbody', {}, rows))),
       pages > 1 && h('div', { class: 'pager' },
-        h('button', { class: 'btn small', disabled: page === 0, onclick: () => go(-1) }, '‹ Anteriores'),
+        h('button', { class: 'btn small', 'data-focus': `${key}-prev`, disabled: page === 0, onclick: () => go(-1) }, '‹ Anteriores'),
         h('span', { class: 'muted' }, `Conjuntos ${page * PAGE}–${Math.min(sets, (page + 1) * PAGE) - 1} de ${sets}`),
-        h('button', { class: 'btn small', disabled: page === pages - 1, onclick: () => go(1) }, 'Siguientes ›')));
+        h('button', { class: 'btn small', 'data-focus': `${key}-next`, disabled: page === pages - 1, onclick: () => go(1) }, 'Siguientes ›')));
   }
 }

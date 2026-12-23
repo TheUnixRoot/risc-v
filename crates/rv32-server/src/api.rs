@@ -668,7 +668,7 @@ async fn breakpoints(
             }
             s.sim.set_breakpoints(pcs.iter().map(|a| a.0));
             let set: Vec<u32> = s.sim.breakpoints().iter().copied().collect();
-            reply(&json!({ "ok": true, "breakpoints": set }))
+            reply(&json!({ "ok": true, "program_id": s.program_id, "breakpoints": set }))
         })
         .await
 }

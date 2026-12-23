@@ -7,8 +7,8 @@ const X = [0, 236, 520, 836, 1040, 1240];
 const TOP = 78;
 const HEIGHT = 548;
 const CAUSE = {
-  startup: 'pipeline llenándose', data: 'burbuja: riesgo de datos', control: 'burbuja: salto',
-  cache_i: 'burbuja: fallo L1I', cache_d: 'burbuja: fallo L1D',
+  startup: 'llenándose', data: 'burbuja: datos', control: 'burbuja: salto',
+  cache_i: 'burbuja: L1I', cache_d: 'burbuja: L1D',
 };
 const PREDICTORS = { always_not_taken: 'siempre no tomado', one_bit: '1 bit', two_bit_saturating: '2 bits', btb_two_bit: 'BTB + 2 bits' };
 
@@ -25,12 +25,13 @@ const WIRES = [
   ['rf-a', 'ID', 'M410 262H506'],
   ['rf-b', 'ID', 'M410 322H506'],
   ['imm-lat', 'ID', 'M404 409H506'],
-  ['a-mux', 'EX', 'M534 262H592'],
-  ['b-mux', 'EX', 'M534 332H592'],
-  ['imm-mux', 'EX', 'M534 409H576V360H592'],
-  ['muxa-alu', 'EX', 'M616 268H640'],
-  ['muxb-alu', 'EX', 'M616 346H640'],
-  ['b-store', 'EX', 'M628 346V420H822'],
+  ['a-mux', 'EX', 'M534 262H560'],
+  ['b-mux', 'EX', 'M534 332H560'],
+  ['muxa-alu', 'EX', 'M584 268H640'],
+  ['b-src', 'EX', 'M584 346H590V334H602'],
+  ['imm-mux', 'EX', 'M534 409H594V360H602'],
+  ['src-alu', 'EX', 'M626 346H640'],
+  ['b-store', 'EX', 'M590 346V420H822'],
   ['alu-br', 'EX', 'M690 254V206'],
   ['alu-lat', 'EX', 'M730 308H822'],
   ['lat-mem', 'MEM', 'M850 308H888'],
@@ -72,8 +73,8 @@ function build() {
     s('path', { id: 'dp-branch', class: 'wire s-EX', d: BRANCH, 'marker-end': 'url(#arrow)' }),
     s('path', { id: 'dp-branch-id', class: 'wire s-ID', d: 'M365 158V126H60V262', 'marker-end': 'url(#arrow)' }),
     WIRES.map(([id, st, d]) => s('path', { id: `w-${id}`, class: `wire s-${st}`, d, 'marker-end': 'url(#arrow)' })),
-    fwd('ex1', `${FWD_EX}556V286H590`), fwd('ex2', `${FWD_EX}556V318H590`),
-    fwd('mem1', `${FWD_MEM}544V276H590`), fwd('mem2', `${FWD_MEM}544V346H590`),
+    fwd('ex1', `${FWD_EX}548V286H558`), fwd('ex2', `${FWD_EX}548V320H558`),
+    fwd('mem1', `${FWD_MEM}541V276H558`), fwd('mem2', `${FWD_MEM}541V348H558`),
     s('text', { id: 'fwd-ex', class: 'fwd-label s-EX', x: 640, y: 446 }, 'EX→EX'),
     s('text', { id: 'fwd-mem', class: 'fwd-label s-MEM', x: 640, y: 486 }, 'MEM→EX'),
     box('pc', 28, 264, 44, 52, ['PC'], 'IF'),
@@ -83,7 +84,7 @@ function build() {
     box('haz', 268, 90, 224, 26, ['Detección de riesgos'], 'ID'),
     box('rf', 290, 236, 120, 130, ['Banco de', 'registros'], 'ID'),
     box('imm', 296, 390, 108, 38, ['Inmediato'], 'ID'),
-    mux('muxa', 592, 238, 'EX'), mux('muxb', 592, 316, 'EX'),
+    mux('muxa', 560, 238, 'EX'), mux('muxb', 560, 316, 'EX'), mux('muxs', 602, 316, 'EX'),
     s('g', { id: 'dp-alu', class: 's-EX' },
       s('path', { class: 'box', d: 'M640 236l90 38v68l-90 38v-56l18-16-18-16z' }),
       s('text', { class: 'cap', x: 696, y: 313, 'text-anchor': 'middle' }, 'ALU')),
@@ -94,7 +95,7 @@ function build() {
       s('rect', { x: X[i + 1] - 14, y: TOP + 74, width: 28, height: 324, rx: 4 }),
       s('text', { transform: `translate(${X[i + 1] + 5} ${TOP + 236}) rotate(-90)`, 'text-anchor': 'middle' }, name))),
     [['v-imem', 156, 364, 'middle'], ['v-rs1', 414, 254], ['v-rs2', 414, 314], ['v-imm', 410, 401],
-      ['v-a', 632, 226, 'end'], ['v-b', 640, 400, 'start'], ['v-res', 736, 299], ['v-taken', 746, 190],
+      ['v-a', 634, 226, 'end'], ['v-b', 636, 402], ['v-store', 710, 437], ['v-res', 735, 299], ['v-taken', 746, 190],
       ['v-addr', 940, 253, 'middle'], ['v-data', 940, 388, 'middle'], ['v-wb', 1130, 297], ['v-rd', 1130, 330]]
       .map(([id, x, y, anchor]) => s('text', { id, class: 'val', x, y, 'text-anchor': anchor })));
 }
@@ -139,7 +140,7 @@ export class PipelineView {
       badge.lastChild.textContent = alert ? v.state.replace('_', ' ') : '';
     });
 
-    const [, lId, lEx] = p.latches ?? [];
+    const [lIf, lId, lEx] = p.latches ?? [];
     const inId = works('ID') && lId?.valid ? lId : null;
     const inEx = works('EX') && lEx?.valid ? lEx : null;
     const ctl = inEx?.control;
@@ -149,18 +150,23 @@ export class PipelineView {
       'ctl-lat': works('ID'), 'rf-a': inId?.rs1 != null, 'rf-b': inId?.rs2 != null, 'imm-lat': inId?.control?.alu_src_imm,
       'a-mux': inEx?.rs1 != null && !p.forwards.some((f) => f.operand === 1),
       'b-mux': inEx?.rs2 != null && !p.forwards.some((f) => f.operand === 2),
-      'imm-mux': ctl?.alu_src_imm, 'muxa-alu': inEx?.rs1 != null, 'muxb-alu': inEx && (ctl.alu_src_imm || inEx.rs2 != null),
+      'imm-mux': ctl?.alu_src_imm, 'muxa-alu': inEx?.rs1 != null, 'src-alu': inEx && (ctl.alu_src_imm || inEx.rs2 != null),
+      'b-src': inEx?.rs2 != null && !ctl.alu_src_imm,
       'b-store': ctl?.mem_write, 'alu-br': ctl?.branch || ctl?.jump, 'alu-lat': inEx && ctl.reg_write || ctl?.mem_write,
       'lat-mem': p.mem, 'lat-data': p.mem?.store, 'mem-lat': p.mem && !p.mem.store && works('MEM'),
       'lat-byp': works('MEM') && !p.mem, 'lat-wb': p.wb, 'wb-rf': p.wb,
     };
     for (const [id] of WIRES) this.on(`w-${id}`, active[id]);
-    for (const [i, l] of (p.latches ?? [{}, {}, {}, {}]).entries()) this.on(`lat-${i}`, l.valid);
+    for (const i of [0, 1, 2, 3]) this.on(`lat-${i}`, !single && p.latches[i].valid);
     for (const [id, st] of [['pc', 'IF'], ['add', 'IF'], ['imem', 'IF'], ['ctl', 'ID'], ['rf', 'ID']]) this.on(`dp-${id}`, works(st));
     this.on('dp-imm', active['lat-imm']);
     this.on('dp-alu', inEx);
     this.on('dp-muxa', active['muxa-alu']);
-    this.on('dp-muxb', active['muxb-alu']);
+    this.on('dp-muxb', inEx?.rs2 != null);
+    this.on('dp-muxs', active['src-alu']);
+    // Con BTB, un salto que se predice tomado en IF no sigue por PC + 4.
+    const btb = lIf?.valid && works('IF') && lIf.predicted_next !== ((lIf.pc + 4) >>> 0);
+    this.el('dp-add').lastChild.textContent = btb ? 'BTB' : 'PC + 4';
     this.on('dp-br', active['alu-br']);
     this.on('dp-dmem', p.mem);
     this.on('dp-muxw', p.wb);
@@ -176,20 +182,21 @@ export class PipelineView {
 
     const io = (c) => (c?.last_access?.cycle === state.cycle ? (c.last_access.hit ? 'acierto' : 'fallo') : null);
     this.text('v-imem', works('IF') || by.IF.state === 'STALL_CACHE' ? io(state.l1i) && `L1I: ${io(state.l1i)}` : null);
-    this.text('v-rs1', inId?.rs1 != null ? shortHex(inId.rs1_value) : null);
-    this.text('v-rs2', inId?.rs2 != null ? shortHex(inId.rs2_value) : null);
-    this.text('v-imm', inId?.control?.alu_src_imm ? shortHex(inId.imm) : null);
+    this.text('v-rs1', inId?.rs1 != null && inId.rs1_value != null ? shortHex(inId.rs1_value) : null);
+    this.text('v-rs2', inId?.rs2 != null && inId.rs2_value != null ? shortHex(inId.rs2_value) : null);
+    this.text('v-imm', inId?.control?.alu_src_imm && inId.imm != null ? shortHex(inId.imm) : null);
     this.text('v-a', inEx?.rs1 != null && p.ex ? shortHex(p.ex.a) : null);
-    this.text('v-b', active['muxb-alu'] && p.ex ? shortHex(p.ex.b) : null);
+    this.text('v-b', active['src-alu'] && p.ex ? shortHex(p.ex.b) : null);
+    this.text('v-store', ctl?.mem_write && inEx.store_value != null ? `dato ${shortHex(inEx.store_value)}` : null);
     this.text('v-res', active['alu-lat'] && p.ex ? shortHex(p.ex.result) : null);
-    this.text('v-taken', ctl?.branch ? (p.ex.taken ? 'tomado' : 'no tomado') : null);
-    this.text('v-addr', p.mem ? shortHex(p.mem.address) : null);
-    this.text('v-data', p.mem ? `${p.mem.store ? '←' : '→'} ${shortHex(p.mem.value)}` : null);
+    this.text('v-taken', ctl?.branch && p.ex ? (p.ex.taken ? 'tomado' : 'no tomado') : null);
+    this.text('v-addr', p.mem?.address != null ? shortHex(p.mem.address) : null);
+    this.text('v-data', p.mem?.value != null ? `${p.mem.store ? '←' : '→'} ${shortHex(p.mem.value)}` : null);
     this.text('v-wb', p.wb ? shortHex(p.wb.value) : null);
     this.text('v-rd', p.wb ? `→ ${reg(p.wb.reg)}` : null);
 
     this.notes.replaceChildren(...this.describe(state, p, single));
-    this.latches.replaceChildren(...(p.latches ?? []).map((l, i) => this.latchCard(l, i)));
+    this.latches.replaceChildren(...(single ? [] : p.latches).map((l, i) => this.latchCard(l, i)));
     this.predictor.replaceChildren(...this.predictorTable(p.predictor));
   }
 
@@ -269,9 +276,24 @@ export class PipelineView {
   /** En monociclo la misma instrucción recorre las cinco etapas en un solo paso. */
   fakeSingle(state) {
     const i = state.last_instruction;
+    // Solo se conoce la instrucción ya ejecutada: sus señales salen de la codificación. Los
+    // operandos no se muestran, porque el banco de registros ya contiene el resultado.
+    const raw = i?.raw ?? 0;
+    const op = raw & 0x7f;
+    const is = (...codes) => codes.includes(op);
+    const control = {
+      mem_read: is(0x03), mem_write: is(0x23), branch: is(0x63), jump: is(0x6f, 0x67),
+      alu_src_imm: is(0x03, 0x13, 0x17, 0x23, 0x37, 0x67, 0x6f), reg_write: state.register_write != null,
+    };
+    const l = {
+      valid: i != null, control,
+      rs1: is(0x03, 0x13, 0x23, 0x33, 0x63, 0x67) ? (raw >>> 15) & 31 : null,
+      rs2: is(0x23, 0x33, 0x63) ? (raw >>> 20) & 31 : null,
+    };
     return {
       stages: STAGES.map((stage) => ({ stage, state: i ? stage : null, pc: i?.pc ?? null, text: i?.text ?? null, bubble: null })),
-      forwards: [], latches: null, redirect: null, data_stall: null, ex: null, mem: null,
+      forwards: [], latches: [{ valid: false }, l, l, l], redirect: null, data_stall: null, ex: null,
+      mem: is(0x03, 0x23) ? { store: is(0x23) } : null,
       wb: state.register_write ? { reg: state.register_write.reg, value: state.register_write.new } : null, predictor: null,
     };
   }

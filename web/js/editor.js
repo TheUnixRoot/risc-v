@@ -32,15 +32,16 @@ export class Editor {
     this.lines = [];
     this.nodes = [];
     this.errors = new Map();
+    /** Para cada línea actual, su número en el último texto ensamblado (0 si es nueva). */
+    this.origin = [];
     this.area.addEventListener('input', () => { this.setErrors([]); this.refresh(); onChange(); });
     this.area.addEventListener('scroll', () => this.syncScroll());
     this.area.addEventListener('keydown', (e) => {
       // Tab sangra; Escape y después Tab permite salir del editor con el teclado.
       if (e.key === 'Escape') this.leaving = true;
-      else if (e.key === 'Tab' && !e.shiftKey && !this.leaving && !e.ctrlKey) {
+      else if (e.key === 'Tab' && !this.leaving && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault();
-        this.area.setRangeText('    ', this.area.selectionStart, this.area.selectionEnd, 'end');
-        this.area.dispatchEvent(new Event('input'));
+        this.indent(e.shiftKey);
       } else if (e.key !== 'Shift') this.leaving = false;
     });
   }
@@ -51,6 +52,58 @@ export class Editor {
     this.area.scrollTop = this.area.scrollLeft = 0;
     this.setErrors([]);
     this.refresh();
+  }
+
+  /** Sustituye un tramo como si se tecleara, de modo que se pueda deshacer con Ctrl+Z. */
+  replace(start, end, text) {
+    this.area.setSelectionRange(start, end);
+    const command = text ? 'insertText' : 'delete';
+    if (start === end && !text) return;
+    if (!document.execCommand(command, false, text)) {
+      this.area.setRangeText(text, start, end, 'end');
+      this.area.dispatchEvent(new Event('input'));
+    }
+  }
+
+  /** Tab: inserta sangría o, con varias líneas seleccionadas, las sangra todas. */
+  indent(back) {
+    const { value, selectionStart: a, selectionEnd: b } = this.area;
+    if (!back && !value.slice(a, b).includes('\n')) {
+      this.replace(a, b, '    ');
+      return;
+    }
+    const start = value.lastIndexOf('\n', a - 1) + 1;
+    // Una selección que acaba al principio de una línea no la incluye.
+    const last = b > a && value[b - 1] === '\n' ? b - 1 : b;
+    const next = value.indexOf('\n', last);
+    const end = next < 0 ? value.length : next;
+    const old = value.slice(start, end);
+    const text = old.split('\n').map((l) => (back ? l.replace(/^(\t| {1,4})/, '') : l && `    ${l}`)).join('\n');
+    if (text === old) return;
+    this.replace(start, end, text);
+    if (a === b) {
+      const caret = Math.max(start, a + text.length - old.length);
+      this.area.setSelectionRange(caret, caret);
+    } else this.area.setSelectionRange(start, start + text.length);
+  }
+
+  /** `source` es lo último ensamblado; el texto actual puede haber cambiado ya. */
+  markAssembled(source) {
+    const lines = source.split('\n');
+    this.origin = lines.map((_, i) => i + 1);
+    this.track(lines, this.lines);
+  }
+
+  /** Traslada `origin` al texto nuevo: lo que va antes y después de la edición no cambia. */
+  track(old, next) {
+    const min = Math.min(old.length, next.length);
+    let head = 0;
+    while (head < min && old[head] === next[head]) head++;
+    let tail = 0;
+    while (tail < min - head && old[old.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
+    const edited = this.origin.slice(head, old.length - tail);
+    const middle = Array.from({ length: next.length - head - tail }, (_, i) => edited[i] ?? 0);
+    this.origin = [...this.origin.slice(0, head), ...middle, ...this.origin.slice(old.length - tail)];
   }
 
   setErrors(list) {
@@ -64,6 +117,7 @@ export class Editor {
   /** Repinta solo las líneas que han cambiado. */
   refresh() {
     const next = this.area.value.split('\n');
+    this.track(this.lines, next);
     while (this.nodes.length > next.length) {
       this.nodes.pop().remove();
       this.gutter.lastChild.remove();

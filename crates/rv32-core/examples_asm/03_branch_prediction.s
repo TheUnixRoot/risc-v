@@ -1,8 +1,8 @@
 # 03 · Predicción de saltos
 #
 # Fase 1: un salto casi siempre tomado. Los contadores de 2 bits lo aciertan casi siempre.
-# Fase 2: un salto que alterna tomado / no tomado. El predictor de 1 bit falla siempre
-#         y el de 2 bits, la mitad de las veces.
+# Fase 2: un salto que alterna no tomado / tomado. El predictor de 1 bit falla casi
+#         siempre y el de 2 bits, la mitad de las veces.
 #
 # Cambia el predictor en Configuración y observa los FLUSH del diagrama Gantt.
 
@@ -28,9 +28,9 @@ fase1:
     li      s2, 0
 fase2:
     andi    t0, s0, 1
-    beqz    t0, par             # T N T N T N ...
-    addi    s2, s2, 100         # iteraciones impares
-par:
+    bnez    t0, impar           # N T N T N T ...
+    addi    s2, s2, 100         # iteraciones pares
+impar:
     addi    s2, s2, 1
     addi    s0, s0, -1
     bnez    s0, fase2

@@ -205,3 +205,26 @@ fn single_cycle_mode_charges_cache_penalties() {
     let m = finish("lw t0, 0(sp)", &c);
     assert_eq!((m.cycles, m.dcache_stalls), (3 + 10, 10));
 }
+
+#[test]
+fn load_use_count_does_not_depend_on_operand_order() {
+    let c = cfg(false, NT);
+    let src = "lw t1, 0(sp)\nnop\nnop\nnop\nli t0, 5\nlw t1, 0(sp)\nadd t2, ";
+    for operands in ["t0, t1", "t1, t0"] {
+        let m = finish(&format!("{src}{operands}"), &c);
+        assert_eq!((m.data_stalls, m.load_use_stalls), (2, 1), "{operands}");
+    }
+}
+
+#[test]
+fn squashed_branches_are_not_counted() {
+    let mut s = Simulator::new(
+        asm("li a7, 10\necall\nf: beqz zero, g\nnop\nnop\ng: ret"),
+        cfg(true, NT),
+    )
+    .unwrap();
+    assert_eq!(s.run(100), StopReason::Halted);
+    let m = s.metrics();
+    assert_eq!((m.instructions_retired, m.branch_total), (2, 0));
+    assert_eq!(m.branch_accuracy, None);
+}

@@ -121,7 +121,7 @@ impl Simulator {
     }
     pub fn set_breakpoints(&mut self, pcs: impl IntoIterator<Item = u32>) {
         self.breakpoints = pcs.into_iter().collect();
-        self.pending.clear();
+        self.pending.retain(|(_, pc)| self.breakpoints.contains(pc));
     }
 
     /// Vuelve al estado inicial del programa. Conserva los breakpoints.
@@ -222,8 +222,7 @@ impl Simulator {
     fn ready_breakpoint(&mut self) -> Option<u32> {
         let &(id, pc) = self.pending.front()?;
         if let Engine::Pipeline(m) = &self.engine {
-            // Un ECALL anterior aún puede terminar el programa: se espera a que se retire.
-            if m.ecall_ahead_of(id) {
+            if m.may_stop_before(id) {
                 return None;
             }
         }

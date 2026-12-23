@@ -146,3 +146,53 @@ fn finished_programs_do_not_advance() {
     assert_eq!(s.step(5), 0);
     assert_eq!((s.run(100), s.tick_count()), (StopReason::Halted, t));
 }
+
+/// Todas las paradas hasta el final, en orden.
+fn stops(program: &str, mode: Mode, breakpoints: &[u32]) -> Vec<StopReason> {
+    let cfg = SimConfig {
+        mode,
+        ..Default::default()
+    };
+    let mut s = Simulator::new(asm(program), cfg).unwrap();
+    s.set_breakpoints(breakpoints.iter().map(|n| TEXT_BASE + 4 * n));
+    let mut out = vec![];
+    while out.last() != Some(&StopReason::Halted) {
+        out.push(s.run(1000));
+        assert!(out.len() < 100);
+    }
+    out
+}
+
+#[test]
+fn pipeline_stops_match_program_order() {
+    for (program, breakpoints) in [
+        // Tras una instrucción que provoca una excepción no hay parada.
+        ("li t0, 1\nsw t0, 0(zero)\nli t1, 2\nli t2, 3", &[2][..]),
+        ("nop\nlw t0, 1(sp)\nli t1, 2\nli t2, 3", &[2, 3]),
+        (".word 0\nli t1, 2\nli t2, 3", &[1, 2]),
+        ("csrw cycle, t0\nli t1, 2\nli t2, 3", &[1, 2]),
+        ("li a7, 999\necall\nli t1, 2\nli t2, 3", &[2, 3]),
+        // Un acceso correcto no la retrasa ni la pierde.
+        ("lw t0, 0(sp)\nli t1, 2\nli t2, 3", &[1, 2]),
+        // EBREAK se anuncia antes que lo que viene detrás.
+        ("li t0, 1\nebreak\nli t1, 2\nnop\nnop", &[1, 2, 3]),
+    ] {
+        assert_eq!(
+            stops(program, Mode::Pipeline, breakpoints),
+            stops(program, Mode::Single, breakpoints),
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn editing_breakpoints_keeps_the_ones_already_reached() {
+    let p = asm("li a7, 1\necall\nli t0, 1\nli t1, 2\nli t2, 3\nli a7, 10\necall");
+    let mut s = Simulator::new(p, SimConfig::default()).unwrap();
+    let (a, b) = (TEXT_BASE + 8, TEXT_BASE + 12);
+    s.set_breakpoints([a, b]);
+    assert_eq!(s.run(100), StopReason::Breakpoint { pc: a });
+    s.set_breakpoints([b]);
+    assert_eq!(s.run(100), StopReason::Breakpoint { pc: b });
+    assert_eq!(s.run(100), StopReason::Halted);
+}

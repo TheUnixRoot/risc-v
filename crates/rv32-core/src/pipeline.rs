@@ -12,8 +12,9 @@
 
 use crate::config::{PredictorKind, SimConfig};
 use crate::disasm::{disassemble_at, SymbolMap};
-use crate::isa::{decode, execute, extend_load, Instr, Op};
+use crate::isa::{decode, execute, extend_load, Instr};
 use crate::machine::{Arch, Trap};
+use crate::memory::AccessKind;
 use crate::metrics::{BubbleCause, Metrics};
 use crate::predictor::{Predictor, PredictorEntry};
 use crate::program::Program;
@@ -67,6 +68,8 @@ struct ExMem {
     result: u32,
     store_value: u32,
     taken: bool,
+    /// En los saltos condicionales, si la predicción falló.
+    mispredicted: Option<bool>,
     trap: Option<Trap>,
     /// Acceso a memoria en curso: `(ciclos restantes, dato)`.
     pending: Option<(u32, u32)>,
@@ -78,6 +81,7 @@ struct MemWb {
     instr: Option<Instr>,
     /// Valor para `rd`, u operando de la CSR.
     value: u32,
+    mispredicted: Option<bool>,
     trap: Option<Trap>,
 }
 
@@ -294,14 +298,31 @@ impl Pipeline {
         self.issued
     }
 
-    /// ¿Hay en EX/MEM/WB un `ECALL` anterior a la instrucción `id`? Podría terminar el
-    /// programa antes de que esta llegue a ejecutarse.
-    pub fn ecall_ahead_of(&self, id: u64) -> bool {
-        let is_ecall =
-            |t: &Tag, i: &Option<Instr>| t.id < id && i.is_some_and(|i| i.op == Op::Ecall);
-        matches!(&self.id_ex, Slot::Valid(s) if is_ecall(&s.tag, &s.instr))
-            || matches!(&self.ex_mem, Slot::Valid(s) if is_ecall(&s.tag, &s.instr))
-            || matches!(&self.mem_wb, Slot::Valid(s) if is_ecall(&s.tag, &s.instr))
+    /// ¿Puede una instrucción anterior a `id` detener el programa antes de que esta se ejecute?
+    ///
+    /// Cuentan las que ya traen una excepción, los accesos a memoria que van a fallar y las de
+    /// sistema, cuyo efecto no se conoce hasta WB.
+    pub fn may_stop_before(&self, id: u64) -> bool {
+        let system = |i: Option<Instr>| i.is_some_and(|i| i.op.is_system());
+        let in_mem = matches!(&self.ex_mem, Slot::Valid(m) if m.tag.id < id
+            && (m.trap.is_some() || system(m.instr) || self.will_fault(m)));
+        let in_wb = matches!(&self.mem_wb, Slot::Valid(w) if w.tag.id < id
+            && (w.trap.is_some() || system(w.instr)));
+        in_mem || in_wb
+    }
+
+    fn will_fault(&self, m: &ExMem) -> bool {
+        m.instr
+            .filter(|i| i.op.access_width() > 0)
+            .is_some_and(|i| {
+                let kind = if i.op.is_store() {
+                    AccessKind::Store
+                } else {
+                    AccessKind::Load
+                };
+                let ram = &self.arch.sys.ram;
+                ram.check(m.result, i.op.access_width(), kind).is_err()
+            })
     }
 
     pub fn metrics(&self) -> Metrics {
@@ -364,6 +385,11 @@ impl Pipeline {
             }
         };
         self.arch.instret += 1;
+        // Al retirarse y no en EX: un salto anulado por una excepción anterior no cuenta.
+        if let Some(missed) = w.mispredicted {
+            self.metrics.branch_total += 1;
+            self.metrics.branch_mispredictions += missed as u64;
+        }
         let rd = w.instr.and_then(|i| i.dest())?;
         if let Some(v) = value {
             self.arch.write_reg(rd, v);
@@ -388,6 +414,7 @@ impl Pipeline {
             tag: m.tag,
             instr: m.instr,
             value: m.result,
+            mispredicted: m.mispredicted,
             trap: m.trap,
         };
         let access = m
@@ -486,6 +513,7 @@ impl Pipeline {
             result: 0,
             store_value: 0,
             taken: false,
+            mispredicted: None,
             trap: e.trap,
             pending: None,
         };
@@ -514,8 +542,7 @@ impl Pipeline {
 
         let missed = r.next_pc != e.predicted_next;
         if i.op.is_branch() {
-            self.metrics.branch_total += 1;
-            self.metrics.branch_mispredictions += missed as u64;
+            out.mispredicted = Some(missed);
         }
         if i.op.is_branch() || i.op.is_jump() {
             self.predictor.update(e.tag.pc, &i, r.taken, r.next_pc);
@@ -589,7 +616,10 @@ impl Pipeline {
             // Cargas, ECALL y CSR no tienen el resultado al salir de EX.
             let late = ex.is_some() && (p.op.is_load() || p.op.is_system());
             let blocks = !self.forwarding || late;
-            if found.is_none_or(|f| blocks && !f.2) {
+            // Si bloquean los dos, manda el que está en EX: es el que fija la espera.
+            if found.is_none_or(|(_, prev, stalls, _)| {
+                blocks && (!stalls || in_ex.is_some_and(|(_, x)| x == pc && x != prev))
+            }) {
                 found = Some((reg, pc, blocks, ex.is_some() && p.op.is_load()));
             }
         }

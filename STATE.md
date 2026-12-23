@@ -10,7 +10,7 @@
 - [x] H4 · Servidor axum + API REST + CLI
 - [x] H5 · Interfaz web
 - [x] H6 · Docker, cruzado Windows y CI
-- [ ] H7 · Verificación integral, README, DONE.flag
+- [x] H7 · Verificación integral, README, DONE.flag
 
 ## Decisiones de diseño
 - **Mapa de memoria** (ensamblador): text `0x00400000` (solo lectura), data `0x10000000`, heap a continuación, pila hasta `0x80000000`. Los ELF usan sus propios `PT_LOAD`.
@@ -21,3 +21,8 @@
 - **Time travel**: puntos de control cada 64 ticks + re-ejecución determinista, en vez de 2000 copias completas.
 - **Sesiones**: cabecera `X-Session-Id` (una por pestaña); sin cabecera se usa la sesión `default`, cómoda para `curl`.
 - Las lecturas de `cycle` dependen de la microarquitectura: los ejemplos no dejan ciclos en registros ni consola por defecto.
+- **Peticiones acotadas**: 100 000 ciclos y 2 s por petición, y un cerrojo asíncrono por sesión, de modo que una sesión ocupada no frena a las demás.
+- **Entradas hostiles**: nombres de 255 caracteres como máximo, `.text` de 256 KiB, reubicaciones sin anidar y `.eqv` con expansión limitada; un fuente pequeño no puede agotar la memoria.
+- **Otras webs**: los POST con `Sec-Fetch-Site` u `Origin` ajenos se rechazan (403).
+- **RARS frente a GNU as**: donde discrepan manda RARS en lo que solo existe en RARS (`.eqv`, `.align` tras etiqueta, listas sin comas); la precedencia de expresiones es la de C, como Ripes.
+- **Interfaz**: las acciones pasan por una cola (`action`/`exclusive` en `main.js`), y el fuente se guarda en `sessionStorage` para recuperar la sesión si el servidor se reinicia.

@@ -2,7 +2,7 @@
 
 Simulador educativo de **RISC-V RV32IM + Zicsr** con interfaz web, escrito en Rust. Ensambla, ejecuta ciclo a ciclo (hacia delante y hacia atrás) y muestra qué hace un pipeline clásico de cinco etapas, sus cachés y su memoria.
 
-Es **un único ejecutable de unos 2,6 MB** que lleva dentro el servidor y la interfaz. No necesita Node, conexión a Internet ni ficheros aparte.
+Es **un único ejecutable de unos 2,7 MB** que lleva dentro el servidor y la interfaz. No necesita Node, conexión a Internet ni ficheros aparte.
 
 ![Pestaña del pipeline](docs/pipeline.png)
 
@@ -41,13 +41,14 @@ Al arrancar, abre **http://localhost:8080** y pulsa `F10` para avanzar un ciclo.
 | `Ctrl+Enter` | Ensamblar |
 | `F10` / `Shift+F10` | Avanzar / retroceder un ciclo |
 | `F5` | Ejecutar o pausar |
-| `Esc` y luego `Tab` | Salir del editor con el teclado (`Tab` solo, sangra) |
+| `Tab` / `Shift+Tab` | Sangrar / quitar sangría en el editor |
+| `Esc` y luego `Tab` | Salir del editor con el teclado |
 
 ## Ensamblador
 
 **Instrucciones**: RV32I completo, extensión M y Zicsr (`cycle`, `time`, `instret`, sus mitades altas y `mscratch`).
 
-**Pseudoinstrucciones**: `li la mv not neg nop seqz snez sltz sgtz sgt sgtu zext.b`, `beqz bnez blez bgez bltz bgtz bgt ble bgtu bleu`, `j jr ret call tail`, `csrr csrw csrs csrc csrwi csrsi csrci`, `rdcycle rdtime rdinstret` (y sus variantes `h`), y cargas y almacenamientos con etiqueta (`lw t0, var` · `sw t0, var, t1`).
+**Pseudoinstrucciones**: `li la mv not neg nop seqz snez sltz sgtz sgt sgtu zext.b zext.h sext.b sext.h`, `beqz bnez blez bgez bltz bgtz bgt ble bgtu bleu`, `j b jr ret call tail`, `csrr csrw csrs csrc csrwi csrsi csrci`, `rdcycle rdtime rdinstret` (y sus variantes `h`), y cargas y almacenamientos con etiqueta (`lw t0, var` · `sw t0, var, t1`).
 
 **Directivas**
 
@@ -58,7 +59,15 @@ Al arrancar, abre **http://localhost:8080** y pulsa `F10` para avanzar un ciclo.
 | Alineación | `.align .p2align` (potencia de 2), `.balign` (bytes) |
 | Símbolos | `.globl .global`, `.equ .set .eqv` |
 
-Admite expresiones, `%hi %lo %pcrel_hi %pcrel_lo`, etiquetas numéricas (`1:` con `1b`/`1f`) y repetición `.word 0 : 64`.
+Admite expresiones, `%hi %lo %pcrel_hi %pcrel_lo`, etiquetas numéricas (`1:` con `1b`/`1f`) y repetición `.word 0 : 64`. La precedencia es la de C.
+
+**Compatibilidad con RARS**
+
+- `.eqv` sustituye texto: vale para números, registros, `4(sp)` o cadenas, con coma o sin ella.
+- Las listas de datos admiten espacios en lugar de comas y pueden seguir en la línea siguiente.
+- `.data` y `.text` admiten una dirección, siempre que esté dentro de su sección y no retroceda.
+- Una etiqueta justo antes de `.align`, en los datos, apunta al dato ya alineado. Con `.balign` y `.p2align` se sigue a GNU as.
+- Los inmediatos negativos pueden escribirse en 32 bits: `xori t0, t0, 0xFFFFFFFF`.
 
 ### Llamadas al sistema
 
@@ -111,7 +120,55 @@ El código de salida es el del programa simulado. Además: 2 si hay error de uso
 
 ## Resultados medidos
 
-@@RESULTADOS@@
+Medido con el propio binario (`rv32-studio run`). Los ciclos son deterministas: salen iguales en cualquier máquina.
+
+**Forwarding** · `02_hazards_forwarding` (766 instrucciones)
+
+| `--forwarding` | Ciclos | CPI | Stalls de datos |
+|---|---:|---:|---:|
+| `on` | 918 | 1,198 | 50 |
+| `off` | 1973 | 2,576 | 1105 |
+
+**Caché L1D** · `04_cache_row_vs_col`, matriz de 32×32 con `--cache-l1d on` (512 bytes, 2 vías, líneas de 16 bytes)
+
+| Recorrido | Aciertos L1D | Ciclos | CPI |
+|---|---:|---:|---:|
+| Por filas | 75,0 % | 9761 | 1,897 |
+| Por columnas | 0,0 % | 17 599 | 3,319 |
+| Ambos seguidos | 37,5 % | 27 347 | 2,619 |
+
+La constante `RECORRIDO` del ejemplo elige cuál se ejecuta.
+
+**Predicción de saltos** · `03_branch_prediction` (567 instrucciones)
+
+| `--predictor` | Precisión | Ciclos | CPI |
+|---|---:|---:|---:|
+| `not-taken` | 17,7 % | 887 | 1,564 |
+| `1bit` | 65,1 % | 829 | 1,462 |
+| `2bit` | 81,2 % | 767 | 1,353 |
+| `btb` (2 bits) | 81,2 % | 643 | 1,134 |
+
+**Los seis ejemplos** con el hardware por defecto
+
+| Ejemplo | Instrucciones | Ciclos | CPI |
+|---|---:|---:|---:|
+| `01_fibonacci` | 268 | 312 | 1,164 |
+| `02_hazards_forwarding` | 766 | 918 | 1,198 |
+| `03_branch_prediction` | 567 | 887 | 1,564 |
+| `04_cache_row_vs_col` | 10 443 | 14 547 | 1,393 |
+| `05_quicksort_recursive` | 919 | 1330 | 1,447 |
+| `06_ternary_gemv` | 1771 | 2217 | 1,252 |
+
+Cada uno se simula en unos 10 ms o menos.
+
+### Comprobaciones
+
+- **173 tests**, todos en verde: 152 del núcleo y 21 del servidor y la línea de comandos. `cargo clippy -- -D warnings` no da avisos.
+- Los tests de oro ejecutan programas aleatorios en modo monociclo y en pipeline con distintas configuraciones, y exigen el mismo estado final.
+- Durante el desarrollo se comparó además con herramientas externas, que no forman parte de `cargo test`:
+  - con `qemu-riscv32`, programas aleatorios y código C compilado con clang;
+  - con `llvm-mc`, la codificación de más de 1600 líneas;
+  - con RARS, los 29 tests de enteros de su batería, que pasan todos.
 
 ## Limitaciones
 
@@ -120,6 +177,8 @@ El código de salida es el del programa simulado. Además: 2 si hay error de uso
 - Multiplicar y dividir ocupa un solo ciclo en EX.
 - No se implementan las extensiones A, F, D ni C, `fence.i` ni los modos privilegiados.
 - La salida de consola se conserva hasta 256 KiB.
+- Tamaños máximos: 1 MiB de código fuente, 256 KiB de `.text`, 4 MiB de datos y 8 MiB por ELF.
+- La API simula como mucho 100 000 ciclos o 2 segundos por petición; la interfaz encadena las que hagan falta.
 - No hay autenticación: está pensado para uso local o en un aula, no para exponerlo a Internet.
 
 ## Desarrollo

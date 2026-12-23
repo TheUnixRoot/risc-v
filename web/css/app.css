@@ -92,6 +92,7 @@ input[type="checkbox"] { height: auto; accent-color: var(--accent); }
 .panel + .panel { border-left: 1px solid var(--border); }
 .panel-head { display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 4px 12px; background: var(--surface); border-bottom: 1px solid var(--border-soft); }
 .panel-head > :last-child:not(h2) { margin-left: auto; }
+#listing-info { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 
 /* Editor */
 .editor-pane { flex: 1 1 58%; min-height: 90px; display: flex; flex-direction: column; }
@@ -178,7 +179,7 @@ input[type="checkbox"] { height: auto; accent-color: var(--accent); }
 .notes { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px; min-height: 40px; align-items: center; border-top: 1px solid var(--border-soft); }
 .note { padding: 3px 10px; border-radius: 5px; font-size: 12px; background: color-mix(in srgb, var(--c, #8d96a0) 14%, var(--bg)); border: 1px solid color-mix(in srgb, var(--c, #8d96a0) 45%, var(--bg)); }
 .note code, .kv code { font-family: var(--mono); }
-.latches { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; padding: 4px 14px 14px; }
+.latches { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; padding: 4px 14px 14px; }
 .latch-card { border: 1px solid var(--border); border-radius: 7px; background: var(--surface); padding: 8px 10px; min-width: 0; }
 .latch-card.on { border-color: color-mix(in srgb, var(--c) 50%, var(--border)); }
 .latch-card h3 { font-size: 12px; margin-bottom: 4px; color: var(--muted); }

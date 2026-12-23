@@ -27,7 +27,7 @@ export class Listing {
     }
     this.body.style.height = `${this.items.length * ROW}px`;
     this.box.scrollTop = 0;
-    $('listing-info').textContent = `${program.listing.length} instrucciones · entrada ${hex(program.entry)}`;
+    $('listing-info').textContent = `${program.listing.length} instrucciones · ${hex(program.entry)}`;
     this.render();
   }
 

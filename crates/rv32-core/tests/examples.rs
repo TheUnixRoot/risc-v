@@ -409,6 +409,57 @@ fn timer_demo_survives_interrupts_while_painting() {
     }
 }
 
+/// Lo mismo mientras calcula el color: son pocas instrucciones, así que se interrumpe en cada ciclo.
+#[test]
+fn timer_demo_survives_interrupts_while_mixing_the_color() {
+    let src = source("09_timer_irq_soc").replace(".eqv PERIODO,    400000", ".eqv PERIODO, 30000");
+    for mut s in machines(&src) {
+        frame(&mut s);
+        for before in 1..=40 {
+            let soc = &s.arch().sys.soc;
+            let word = |addr: u32| {
+                (0..4)
+                    .rev()
+                    .fold(0, |v, i| v << 8 | u64::from(soc.peek_byte(addr + i)))
+            };
+            let left = word(0x0200_4000) - word(0x0200_BFF8);
+            run(&mut s, left - before);
+            let (switches, color) = [(0x07, 0xFC1828), (0xF8, 0x10FCFF)][before as usize % 2];
+            s.with_soc(|soc| soc.set_switches(switches));
+            frame(&mut s);
+            let screen = frame(&mut s);
+            assert!(screen[..2048].iter().all(|p| *p == color), "{before}");
+        }
+    }
+}
+
+/// Y conserva también los registros que el programa principal no usa.
+#[test]
+fn timer_demo_handler_preserves_every_register() {
+    // De x10 a x31, menos los que usa el programa principal: s0-s2 (x8, x9, x18) y t3 (x28).
+    let marked: Vec<usize> = (10..32).filter(|r| ![18, 28].contains(r)).collect();
+    let marks: String = marked
+        .iter()
+        .map(|r| format!("        li x{r}, {}\n", 1000 + r))
+        .collect();
+    let original = source("09_timer_irq_soc");
+    let src = original
+        .replace(".eqv PERIODO,    400000", ".eqv PERIODO, 30000")
+        .replacen("main:\n", &format!("main:\n{marks}"), 1);
+    for mut s in machines(&src) {
+        let sp = s.arch().regs[2];
+        for _ in 0..3 {
+            frame(&mut s);
+        }
+        // El fotograma se confirma dentro del manejador: se le deja volver.
+        run(&mut s, 2_000);
+        for r in &marked {
+            assert_eq!(s.arch().regs[*r], 1000 + *r as u32, "x{r}");
+        }
+        assert_eq!(s.arch().regs[2], sp, "sp");
+    }
+}
+
 /// `mtimecmp` es de 64 bits: el programa sigue a su ritmo cuando la mitad baja da la vuelta.
 #[test]
 fn timer_demo_crosses_32_bits() {

@@ -251,7 +251,7 @@ A 60 FPS el límite lo pone el navegador: se muestra una generación por fotogra
 
 ### Comprobaciones
 
-- **243 tests**, todos en verde: 212 del núcleo y 31 del servidor y la línea de comandos. `cargo clippy -- -D warnings` no da avisos.
+- **245 tests**, todos en verde: 214 del núcleo y 31 del servidor y la línea de comandos. `cargo clippy -- -D warnings` no da avisos.
 - Los tests de oro ejecutan programas aleatorios en modo monociclo y en pipeline con distintas configuraciones, y exigen el mismo estado final. Otros interrumpen el pipeline al azar y comprueban que las interrupciones son precisas.
 - Los ejemplos del SoC se comparan con modelos aparte: el Juego de la vida, píxel a píxel durante 300 generaciones; Snake, fotograma a fotograma en partidas al azar y hasta llenar el tablero.
 - Durante el desarrollo se comparó además con herramientas externas, que no forman parte de `cargo test`:

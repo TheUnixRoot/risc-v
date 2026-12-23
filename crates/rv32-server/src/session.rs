@@ -1,0 +1,113 @@
+//! Sesiones en memoria: un simulador independiente por cliente.
+
+use rv32_core::assembler::assemble;
+use rv32_core::config::SimConfig;
+use rv32_core::examples;
+use rv32_core::program::Program;
+use rv32_core::simulator::Simulator;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Sesiones simultáneas como máximo; al superarlo se descarta la más inactiva.
+pub const MAX_SESSIONS: usize = 64;
+/// Una sesión sin uso durante este tiempo se elimina.
+const IDLE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Sesión que comparten los clientes que no envían `X-Session-Id` (por ejemplo, `curl`).
+pub const DEFAULT_SESSION: &str = "default";
+
+pub struct Session {
+    pub sim: Simulator,
+    /// Identifica el programa cargado: cambia en cada carga.
+    pub program_id: u64,
+    pub name: String,
+}
+
+static NEXT_PROGRAM: AtomicU64 = AtomicU64::new(1);
+
+impl Session {
+    fn new() -> Result<Self, String> {
+        let example = examples::all()
+            .into_iter()
+            .next()
+            .ok_or("no hay ejemplos incrustados")?;
+        let program = assemble(example.source).map_err(|e| {
+            let first = e.first().map(ToString::to_string).unwrap_or_default();
+            format!("el ejemplo inicial no ensambla: {first}")
+        })?;
+        Ok(Session {
+            sim: Simulator::new(program, SimConfig::default())?,
+            program_id: NEXT_PROGRAM.fetch_add(1, Ordering::Relaxed),
+            name: example.id.to_owned(),
+        })
+    }
+
+    /// Carga otro programa conservando la configuración del hardware.
+    pub fn load(&mut self, name: String, program: Program, cfg: SimConfig) -> Result<(), String> {
+        self.sim = Simulator::new(program, cfg)?;
+        self.program_id = NEXT_PROGRAM.fetch_add(1, Ordering::Relaxed);
+        self.name = name;
+        Ok(())
+    }
+}
+
+struct Entry {
+    session: Arc<Mutex<Session>>,
+    last_used: Instant,
+}
+
+/// Almacén de sesiones.
+#[derive(Default)]
+pub struct Sessions {
+    map: Mutex<HashMap<String, Entry>>,
+}
+
+/// Un pánico con el cerrojo tomado no debe inutilizar la sesión para siempre.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Sessions {
+    /// Obtiene la sesión, creándola si no existe.
+    pub fn get(&self, id: &str) -> Result<Arc<Mutex<Session>>, String> {
+        let now = Instant::now();
+        let mut map = lock(&self.map);
+        if let Some(e) = map.get_mut(id) {
+            e.last_used = now;
+            return Ok(e.session.clone());
+        }
+        map.retain(|_, e| now.duration_since(e.last_used) < IDLE_LIMIT);
+        while map.len() >= MAX_SESSIONS {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => map.remove(&k),
+                None => break,
+            };
+        }
+        let session = Arc::new(Mutex::new(Session::new()?));
+        map.insert(
+            id.to_owned(),
+            Entry {
+                session: session.clone(),
+                last_used: now,
+            },
+        );
+        Ok(session)
+    }
+
+    pub fn len(&self) -> usize {
+        lock(&self.map).len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Un identificador válido tiene de 8 a 64 caracteres alfanuméricos o guiones.
+pub fn valid_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}

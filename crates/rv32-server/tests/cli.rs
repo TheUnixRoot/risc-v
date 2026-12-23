@@ -134,3 +134,42 @@ fn server_starts_and_answers_the_healthcheck() {
     assert!(String::from_utf8_lossy(&busy.stderr).contains("--port"));
     assert!(!cli(&["healthcheck", "--port", &port]).status.success());
 }
+
+/// `docker stop` y Ctrl+C funcionan aunque un cliente deje una petición a medias.
+#[cfg(unix)]
+#[test]
+fn server_stops_with_a_stuck_client() {
+    use std::io::Write;
+    let mut server = Command::new(BIN)
+        .args(["serve", "--host", "127.0.0.1", "--port", "0"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line.split("http://").nth(1).unwrap();
+    let addr = addr.split_whitespace().next().unwrap();
+    let mut stuck = std::net::TcpStream::connect(addr).unwrap();
+    stuck.write_all(b"GET /api/hea").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let kill = Command::new("kill")
+        .args(["-TERM", &server.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = server.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed().as_secs() > 8 {
+            server.kill().unwrap();
+            panic!("el servidor no se detuvo");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0));
+}

@@ -87,3 +87,36 @@ fn never_panics_on_corrupted_files() {
         let _ = load(&b);
     }
 }
+
+#[test]
+fn overlapping_symbol_names_do_not_multiply() {
+    // 50 000 símbolos cuyos nombres son sufijos de una misma cadena de 1 MB.
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let mut b = PRIMES.to_vec();
+    let shoff = word(&b, 32);
+    let count = u16::from_le_bytes([b[48], b[49]]) as usize;
+    let headers = || (0..count).map(|i| shoff + i * 40);
+    let symtab = headers().find(|h| word(PRIMES, h + 4) == 2).unwrap();
+    let strtab = shoff + word(&b, symtab + 24) * 40;
+
+    let names = b.len();
+    b.resize(names + 1_000_000, b'a');
+    let table = b.len();
+    for i in 0..50_000u32 {
+        b.extend(i.to_le_bytes()); // nombre
+        b.extend((0x11000 + i).to_le_bytes()); // valor
+        b.extend([0, 0, 0, 0, 0x12, 0, 1, 0]); // tamaño, GLOBAL FUNC, sección 1
+    }
+    let len = b.len() - table;
+    for (at, v) in [
+        (strtab + 16, names),
+        (strtab + 20, 1_000_000),
+        (symtab + 16, table),
+        (symtab + 20, len),
+    ] {
+        b[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    let p = load(&b).expect("los símbolos son solo informativos");
+    let total: usize = p.symbols.keys().map(String::len).sum();
+    assert!(!p.symbols.is_empty() && total < 20 << 20, "{total} bytes");
+}

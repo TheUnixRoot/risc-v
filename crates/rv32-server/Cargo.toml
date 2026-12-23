@@ -19,7 +19,7 @@ rv32-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 axum = { version = "0.8", features = ["multipart"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 clap = { version = "4", features = ["derive"] }
 rust-embed = { version = "8", features = ["debug-embed", "mime-guess"] }
 

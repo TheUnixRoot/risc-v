@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+/// El cerrojo de cada sesión es asíncrono: las peticiones que esperan turno no ocupan hilos y
+/// una sesión saturada no deja sin servicio a las demás.
+pub type Shared = Arc<tokio::sync::Mutex<Session>>;
+
 /// Sesiones simultáneas como máximo; al superarlo se descarta la más inactiva.
 pub const MAX_SESSIONS: usize = 64;
 /// Una sesión sin uso durante este tiempo se elimina.
@@ -53,7 +57,7 @@ impl Session {
 }
 
 struct Entry {
-    session: Arc<Mutex<Session>>,
+    session: Shared,
     last_used: Instant,
 }
 
@@ -63,14 +67,13 @@ pub struct Sessions {
     map: Mutex<HashMap<String, Entry>>,
 }
 
-/// Un pánico con el cerrojo tomado no debe inutilizar la sesión para siempre.
-pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Sessions {
     /// Obtiene la sesión, creándola si no existe.
-    pub fn get(&self, id: &str) -> Result<Arc<Mutex<Session>>, String> {
+    pub fn get(&self, id: &str) -> Result<Shared, String> {
         let now = Instant::now();
         let mut map = lock(&self.map);
         if let Some(e) = map.get_mut(id) {
@@ -88,7 +91,7 @@ impl Sessions {
                 None => break,
             };
         }
-        let session = Arc::new(Mutex::new(Session::new()?));
+        let session = Arc::new(tokio::sync::Mutex::new(Session::new()?));
         map.insert(
             id.to_owned(),
             Entry {

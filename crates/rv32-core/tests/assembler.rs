@@ -451,3 +451,30 @@ fn encodings_match_llvm() {
         assert_eq!(l, e, "{}", disassemble(*e));
     }
 }
+
+/// Entradas pequeñas que describen resultados enormes: deben fallar o acabar enseguida.
+#[test]
+fn small_input_cannot_exhaust_the_machine() {
+    let start = std::time::Instant::now();
+    // Una reubicación que se refiere a sí misma.
+    let (_, col, msg) = error("L1: auipc a0, %pcrel_hi(%pcrel_lo(L1))");
+    assert_eq!(col, 25);
+    assert!(msg.contains("otra reubicación"), "{msg}");
+    // Una expresión larga repetida millones de veces.
+    let sum = vec!["1"; 90].join("+");
+    assert_eq!(data(&format!(".data\n.byte {sum} : 4194304"), 2), [90, 90]);
+    // Un nombre larguísimo que cada instrucción del listado repetiría.
+    let name = "x".repeat(500_000);
+    let (.., msg) = error(&format!("{name}: 1: {}", "j 1b;".repeat(20_000)));
+    assert!(msg.contains("255 caracteres"), "{msg}");
+    // Cadenas de definiciones hacia delante, en el peor orden y en círculo.
+    let mut chain: String = (0..20_000)
+        .map(|i| format!(".equ k{i}, k{}\n", i + 1))
+        .collect();
+    chain.push_str(".equ k20000, 7\nli a0, k0");
+    // La primera pasada reserva dos palabras: aún no conoce el valor.
+    assert_eq!(dis(&chain), ["lui a0, 0x0", "addi a0, a0, 7"]);
+    let (line, _, msg) = error(".equ a, b\n.equ b, a");
+    assert_eq!((line, msg.contains("no definido")), (1, true), "{msg}");
+    assert!(start.elapsed().as_secs() < 10);
+}

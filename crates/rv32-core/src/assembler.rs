@@ -40,6 +40,8 @@ impl std::error::Error for AsmError {}
 const MAX_ERRORS: usize = 50;
 /// Límite de operadores y anidamiento por expresión: acota la recursión.
 const MAX_EXPR_NODES: usize = 200;
+/// Longitud máxima de un nombre: se repite en cada instrucción del listado que lo usa.
+const MAX_NAME: usize = 255;
 
 // ---------------------------------------------------------------------------
 // Análisis léxico
@@ -220,6 +222,9 @@ fn lex(line: &str) -> ColResult<Vec<Token>> {
                 while chars.get(i).is_some_and(|c| is_ident_char(*c)) {
                     i += 1;
                 }
+                if i - start > MAX_NAME {
+                    return err(start, format!("nombre de más de {MAX_NAME} caracteres"));
+                }
                 Tok::Ident(chars[start..i].iter().collect())
             }
             '%' if next.is_some_and(is_ident_start) => {
@@ -275,6 +280,18 @@ enum Expr {
     Reloc(RelocKind, Box<Expr>, usize),
 }
 
+impl Expr {
+    /// Primer símbolo de la expresión que aún no está en `known`.
+    fn first_missing(&self, known: &HashMap<String, Value>) -> Option<&str> {
+        match self {
+            Expr::Num(_) | Expr::Dot => None,
+            Expr::Sym(name, _) => (!known.contains_key(name)).then_some(name),
+            Expr::Unary(_, e) | Expr::Reloc(_, e, _) => e.first_missing(known),
+            Expr::Bin(_, a, b, _) => a.first_missing(known).or_else(|| b.first_missing(known)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Operand {
     Reg(u8),
@@ -295,6 +312,7 @@ struct Parser<'a> {
     pos: usize,
     locals: &'a LocalCounts,
     nodes: usize,
+    in_reloc: bool,
     /// Columna a la que atribuir los errores de "falta algo al final".
     end: usize,
 }
@@ -306,6 +324,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             locals,
             nodes: 0,
+            in_reloc: false,
             end: toks.last().map_or(0, |t| t.end),
         }
     }
@@ -369,9 +388,17 @@ impl<'a> Parser<'a> {
                     "pcrel_lo" => RelocKind::PcrelLo,
                     _ => return err(col, format!("reubicación no soportada: %{name}")),
                 };
+                // Sin anidar: un %pcrel_lo que apuntara a sí mismo no terminaría de evaluarse.
+                if std::mem::replace(&mut self.in_reloc, true) {
+                    return err(
+                        col,
+                        format!("%{name} no puede ir dentro de otra reubicación"),
+                    );
+                }
                 self.expect("(")?;
                 let e = self.expr(0)?;
                 self.expect(")")?;
+                self.in_reloc = false;
                 Ok(Expr::Reloc(kind, Box::new(e), col))
             }
             Tok::Punct("(") => {
@@ -653,10 +680,10 @@ enum StmtKind {
         ops: Vec<(Operand, usize)>,
         words: u32,
     },
-    /// `(expresión, columna)` de `width` bytes cada una.
+    /// `(expresión, columna, repeticiones)` de `width` bytes cada una.
     Data {
         width: u32,
-        items: Vec<(Expr, usize)>,
+        items: Vec<(Expr, usize, usize)>,
     },
 }
 
@@ -948,15 +975,17 @@ impl Assembler {
                 self.align(width, head.start)?;
                 self.bind_labels();
                 let mut items = Vec::new();
+                let mut total = 0;
                 for (e, c, times) in p.data_list()? {
                     let n = match times {
-                        Some(t) => self.constant(&t, c, 0, DATA_MAX as i64)? as u64,
+                        Some(t) => self.constant(&t, c, 0, DATA_MAX as i64)? as usize,
                         None => 1,
                     };
-                    self.reserve((items.len() as u64 + n) * width as u64, c)?;
-                    items.resize(items.len() + n as usize, (e, c));
+                    total += n;
+                    self.reserve(total as u64 * width as u64, c)?;
+                    items.push((e, c, n));
                 }
-                let off = self.emit_zeros(items.len() * width as usize);
+                let off = self.emit_zeros(total * width as usize);
                 self.push_stmt(
                     off,
                     head.start,
@@ -1180,37 +1209,46 @@ impl Assembler {
     // Segunda pasada
     // -----------------------------------------------------------------------
 
+    /// Resuelve los `.equ` que usan símbolos definidos más adelante. Cada uno espera al
+    /// símbolo que le falta, así que una cadena de N definiciones cuesta O(N).
     fn resolve_deferred(&mut self) {
-        // Cada vuelta resuelve al menos un símbolo, o se detiene.
-        loop {
-            let mut progress = false;
-            let mut failed = Vec::new();
-            for d in std::mem::take(&mut self.deferred) {
-                let ctx = EvalCtx {
-                    symbols: &self.symbols,
-                    bases: None,
-                    dot: d.dot,
-                    pcrel_hi: &self.pcrel_hi,
-                };
-                match ctx.eval(&d.expr) {
-                    Ok(v) => {
-                        self.symbols.insert(d.name, v);
-                        progress = true;
-                    }
-                    Err(e) => failed.push((d, e)),
+        let mut waiting: HashMap<String, Vec<DeferredEqu>> = HashMap::new();
+        let mut ready = std::mem::take(&mut self.deferred);
+        let mut failed = Vec::new();
+        while let Some(d) = ready.pop() {
+            if let Some(missing) = d.expr.first_missing(&self.symbols) {
+                let missing = missing.to_owned();
+                waiting.entry(missing).or_default().push(d);
+                continue;
+            }
+            match self.eval_deferred(&d) {
+                Ok(v) => {
+                    ready.extend(waiting.remove(&d.name).unwrap_or_default());
+                    self.symbols.insert(d.name, v);
                 }
+                Err((col, msg)) => failed.push((d.line, col, msg)),
             }
-            if failed.is_empty() {
-                return;
-            }
-            if !progress {
-                for (d, (col, msg)) in failed {
-                    self.error(d.line, col, msg);
-                }
-                return;
-            }
-            self.deferred = failed.into_iter().map(|(d, _)| d).collect();
         }
+        for d in waiting.into_values().flatten() {
+            if let Err((col, msg)) = self.eval_deferred(&d) {
+                failed.push((d.line, col, msg));
+            }
+        }
+        failed.sort_unstable();
+        failed.truncate(MAX_ERRORS);
+        for (line, col, msg) in failed {
+            self.error(line, col, msg);
+        }
+    }
+
+    fn eval_deferred(&self, d: &DeferredEqu) -> ColResult<Value> {
+        EvalCtx {
+            symbols: &self.symbols,
+            bases: None,
+            dot: d.dot,
+            pcrel_hi: &self.pcrel_hi,
+        }
+        .eval(&d.expr)
     }
 
     fn finish(mut self) -> Result<Program, Vec<AsmError>> {
@@ -1430,13 +1468,14 @@ fn encode_stmt(s: &Stmt, ctx: &EvalCtx) -> ColResult<Vec<u8>> {
         StmtKind::Data { width, items } => {
             let bits = width * 8;
             let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << bits) - 1);
-            let mut out = Vec::with_capacity(items.len() * *width as usize);
-            for (e, col) in items {
+            let mut out = Vec::new();
+            for (e, col, times) in items {
                 let v = ctx.eval(e).map_err(|e| at(e, *col))?.v;
                 if !(lo..=hi).contains(&v) {
                     return err(*col, format!("el valor {v} no cabe en {bits} bits"));
                 }
-                out.extend_from_slice(&(v as u32).to_le_bytes()[..*width as usize]);
+                let bytes = (v as u32).to_le_bytes();
+                (0..*times).for_each(|_| out.extend_from_slice(&bytes[..*width as usize]));
             }
             Ok(out)
         }

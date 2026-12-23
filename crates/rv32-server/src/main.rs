@@ -5,7 +5,13 @@ use rv32_server::cli::{self, Cli, Command, ServeArgs, EXIT_USAGE};
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+/// Tiempo que se espera a las peticiones en curso al cerrar.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -60,10 +66,19 @@ fn serve(args: ServeArgs, try_next_ports: bool) -> Result<u8, String> {
         if args.open {
             open_browser(&url);
         }
-        axum::serve(listener, rv32_server::app())
-            .with_graceful_shutdown(shutdown())
-            .await
-            .map_err(|e| format!("el servidor se detuvo: {e}"))
+        let stop = Arc::new(Notify::new());
+        let notified = stop.clone();
+        let server = axum::serve(listener, rv32_server::app())
+            .with_graceful_shutdown(async move { notified.notified().await });
+        tokio::select! {
+            r = async { server.await } => r.map_err(|e| format!("el servidor se detuvo: {e}")),
+            // Lo que esté a medias tiene un margen; un cliente colgado no impide salir.
+            () = async {
+                shutdown().await;
+                stop.notify_one();
+                tokio::time::sleep(SHUTDOWN_GRACE).await;
+            } => Ok(()),
+        }
     })?;
     // Una simulación en curso no debe retrasar la salida.
     runtime.shutdown_background();

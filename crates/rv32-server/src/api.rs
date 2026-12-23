@@ -1,6 +1,6 @@
 //! API REST bajo `/api`.
 
-use crate::session::{lock, valid_id, Session, Sessions, DEFAULT_SESSION};
+use crate::session::{valid_id, Session, Sessions, Shared, DEFAULT_SESSION};
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Query, Request};
@@ -20,9 +20,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Límite duro de ciclos por petición: un bucle infinito nunca bloquea el servidor.
 pub const MAX_CYCLES_PER_REQUEST: u64 = 100_000;
+/// Tiempo máximo simulando por petición. Solo se alcanza con programas que imprimen cadenas
+/// enormes sin parar; la respuesta indica entonces menos pasos de los pedidos.
+const MAX_RUN_TIME: Duration = Duration::from_secs(2);
+/// Cada cuántos ciclos se comprueba [`MAX_RUN_TIME`].
+const RUN_SLICE: u64 = 500;
 /// Tamaño máximo de una petición (los ELF son lo más grande que se sube).
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_SOURCE: usize = 1024 * 1024;
@@ -188,7 +194,7 @@ impl<'de> Deserialize<'de> for Address {
 }
 
 /// Sesión indicada por la cabecera `X-Session-Id`.
-struct Current(Arc<std::sync::Mutex<Session>>);
+struct Current(Shared);
 
 impl FromRequestParts<Arc<Sessions>> for Current {
     type Rejection = ApiError;
@@ -212,7 +218,8 @@ impl Current {
         self,
         f: impl FnOnce(&mut Session) -> Result<T, ApiError> + Send + 'static,
     ) -> Result<T, ApiError> {
-        tokio::task::spawn_blocking(move || f(&mut lock(&self.0)))
+        let mut session = self.0.lock_owned().await;
+        tokio::task::spawn_blocking(move || f(&mut session))
             .await
             .map_err(|_| ApiError::internal("fallo interno del simulador"))?
     }
@@ -571,7 +578,11 @@ async fn step(current: Current, body: Body<StepRequest>) -> Result<Response, Api
     let n = body.0.cycles.min(MAX_CYCLES_PER_REQUEST);
     current
         .with(move |s| {
-            let steps = s.sim.step(n);
+            let start = Instant::now();
+            let mut steps = 0;
+            while steps < n && s.sim.halt().is_none() && start.elapsed() < MAX_RUN_TIME {
+                steps += s.sim.step((n - steps).min(RUN_SLICE));
+            }
             moved(s, steps, None)
         })
         .await
@@ -602,7 +613,15 @@ async fn run(current: Current, body: Body<RunRequest>) -> Result<Response, ApiEr
     current
         .with(move |s| {
             let before = s.sim.tick_count();
-            let stop = s.sim.run(max);
+            let start = (Instant::now(), s.sim.arch().cycle);
+            let stop = loop {
+                let left = max.saturating_sub(s.sim.arch().cycle - start.1);
+                let stop = s.sim.run(left.min(RUN_SLICE));
+                let last = left <= RUN_SLICE || start.0.elapsed() >= MAX_RUN_TIME;
+                if last || !matches!(stop, StopReason::MaxCycles) {
+                    break stop;
+                }
+            };
             moved(s, s.sim.tick_count() - before, Some(stop))
         })
         .await

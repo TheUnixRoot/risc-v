@@ -12,6 +12,12 @@ pub const EM_RISCV: u16 = 243;
 const MAX_IMAGE: u64 = 16 << 20;
 /// Instrucciones máximas en el listado.
 const MAX_LISTING: usize = 1 << 16;
+/// Segmentos cargables: un ejecutable normal tiene menos de diez.
+const MAX_SEGMENTS: usize = 64;
+/// Límites de la tabla de símbolos. Los nombres pueden solaparse dentro del fichero, así que
+/// sin ellos un ELF pequeño podría describir gigabytes de texto.
+const MAX_SYMBOLS: usize = 1 << 16;
+const MAX_NAME: usize = 255;
 const PT_LOAD: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHF_EXECINSTR: u32 = 4;
@@ -162,6 +168,9 @@ fn load_segments(r: &Reader) -> Result<Image, ElfError> {
             writable: flags & 2 != 0,
             executable,
         };
+        if segments.len() == MAX_SEGMENTS {
+            return fail(format!("tiene más de {MAX_SEGMENTS} segmentos cargables"));
+        }
         if segments.iter().any(|s| overlaps(s, &seg)) {
             return fail("hay segmentos solapados");
         }
@@ -214,6 +223,9 @@ fn read_symbols(r: &Reader, sections: &[Section]) -> Result<BTreeMap<String, u32
     let table = Reader(r.slice(tab.off, tab.size)?);
     let step = tab.entsize.max(16);
     for i in 0..tab.size / step {
+        if out.len() == MAX_SYMBOLS {
+            break;
+        }
         let base = i * step;
         let (name, value) = (table.u32(base)?, table.u32(base + 4)?);
         let info = table.slice(base + 12, 1)?[0];
@@ -225,6 +237,7 @@ fn read_symbols(r: &Reader, sections: &[Section]) -> Result<BTreeMap<String, u32
         let Some(rest) = names.get(name as usize..) else {
             continue;
         };
+        let rest = &rest[..rest.len().min(MAX_NAME)];
         let len = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
         let text = String::from_utf8_lossy(&rest[..len]);
         // `$x`/`$d` son marcas de mapeo del ensamblador, no nombres.

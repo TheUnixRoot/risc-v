@@ -396,3 +396,57 @@ async fn sessions_are_isolated_and_bounded() {
     assert_eq!(store.len(), MAX_SESSIONS);
     assert_eq!(a.get("/api/state").await.1["registers"][10], 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saturated_session_does_not_block_the_others() {
+    // Cada ecall recorre 64 KiB: 100 000 ciclos así tardarían casi un minuto.
+    let heavy = Client::new();
+    heavy
+        .asm(".data\ns: .byte 65 : 70000\n.text\nla a0, s\nli a7, 4\nb: ecall\nj b")
+        .await;
+    let start = std::time::Instant::now();
+    let requests: Vec<_> = (0..700)
+        .map(|_| {
+            let app = heavy.app.clone();
+            tokio::spawn(async move {
+                let req = Request::post("/api/run").header("x-session-id", "sesion-de-prueba");
+                app.oneshot(req.body(Body::empty()).unwrap()).await
+            })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let other = Client {
+        app: heavy.app.clone(),
+        session: "otra-sesion",
+    };
+    let v = other.ok("/api/step", json!({})).await;
+    assert_eq!(v["steps"], 1);
+    let v = heavy
+        .app
+        .clone()
+        .oneshot(Request::get("/api/health").body(Body::empty()).unwrap());
+    assert_eq!(v.await.unwrap().status(), StatusCode::OK);
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    for r in &requests {
+        r.abort();
+    }
+}
+
+#[tokio::test]
+async fn run_and_step_have_a_time_limit() {
+    let c = Client::new();
+    c.asm(".data\ns: .byte 65 : 70000\n.text\nla a0, s\nli a7, 4\nb: ecall\nj b")
+        .await;
+    for path in ["/api/run", "/api/step"] {
+        let start = std::time::Instant::now();
+        let body = if path == "/api/run" {
+            json!({})
+        } else {
+            json!({ "cycles": 100_000 })
+        };
+        let v = c.ok(path, body).await;
+        let steps = v["steps"].as_u64().unwrap();
+        assert!(steps > 0 && steps <= 100_000);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+}

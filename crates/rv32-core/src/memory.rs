@@ -23,7 +23,7 @@ pub const STACK_SIZE: u32 = 1 << 20;
 /// Tamaño del heap.
 pub const HEAP_SIZE: u32 = 4 << 20;
 /// Límite de `.text`.
-pub const TEXT_MAX: u32 = 1 << 20;
+pub const TEXT_MAX: u32 = 256 << 10;
 /// Límite de `.data` + `.rodata` + `.bss`.
 pub const DATA_MAX: u32 = 4 << 20;
 

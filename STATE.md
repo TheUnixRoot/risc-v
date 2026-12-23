@@ -9,7 +9,7 @@
 - [x] H3 · Cachés, pipeline, snapshots y test de oro
 - [x] H4 · Servidor axum + API REST + CLI
 - [x] H5 · Interfaz web
-- [ ] H6 · Docker, cruzado Windows y CI
+- [x] H6 · Docker, cruzado Windows y CI
 - [ ] H7 · Verificación integral, README, DONE.flag
 
 ## Decisiones de diseño

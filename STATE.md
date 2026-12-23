@@ -18,7 +18,7 @@
 - [x] H10 · Caché L2 unificada, AMAT y coherencia L1D→L2→RAM
 - [x] H11 · Ráfagas (`/api/run-burst`), framebuffer compacto y endpoints `/api/soc/*`
 - [x] H12 · Pestaña «SoC & Pantalla 64×64», L2 en la interfaz y ejemplos 07–10
-- [ ] H13 · Verificación integral v2, Docker, README y `DONE_V2.flag`
+- [x] H13 · Verificación integral v2, Docker, README y `DONE_V2.flag`
 
 ## Decisiones de diseño
 - **Mapa de memoria** (ensamblador): text `0x00400000` (solo lectura), data `0x10000000`, heap a continuación, pila hasta `0x80000000`. Los ELF usan sus propios `PT_LOAD`.
@@ -50,5 +50,7 @@
 - **Botones**: `/api/soc/input` sin `key` encola la tecla de cada botón recién pulsado (W, S, A, D, espacio, salto de línea).
 - **Breakpoints en el pipeline**: se detiene al terminar ID, salvo que una instrucción de sistema o una interrupción habilitada pueda anular la instrucción; entonces se decide simulando un tick en una copia, justo antes de MEM. Así nunca se para después de un efecto MMIO ni dos veces por la misma ejecución.
 - **Modo turbo de la interfaz**: cada fotograma del navegador simula el tiempo real transcurrido a un reloj elegible (8 MHz por defecto), con ráfagas que paran en `FB_COMMIT`. El reloj evita que un juego vaya demasiado rápido; Snake y la demo 09 marcan su ritmo con `mtimecmp`.
-- **Teclado**: los mandos solo atienden al teclado con el foco dentro de la pestaña del SoC y fuera de sus cajas de texto.
+- **Teclado**: los mandos solo atienden al teclado con el foco dentro de la pestaña del SoC y fuera de sus cajas de texto. Tras usar un control con el ratón, el foco vuelve a la pantalla.
+- **Mandos tras retroceder**: el paso atrás restaura los botones de aquel momento; al reanudar se reenvían los que están pulsados de verdad.
+- **Identificadores de programa**: empiezan en la hora de arranque (ms × 1000), para que una página abierta antes de reiniciar el servidor detecte que su sesión ya no existe.
 - **Ejemplos del SoC** (`Example.soc`): no terminan; los tests los comparan por fotogramas en vez de esperar a su final.

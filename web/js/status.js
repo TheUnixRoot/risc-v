@@ -4,6 +4,9 @@ import { $, ABI, h, hex, num, pct } from './util.js';
 const STACK = [['useful', 'útiles'], ['data', 'riesgos de datos'], ['control', 'saltos'], ['cache_i', 'L1I'], ['cache_d', 'L1D'], ['trap', 'traps'], ['idle', 'WFI'], ['startup', 'arranque']];
 const dec = (x) => (x == null ? '–' : x.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 3 }));
 
+/** Cifra completa mientras quepa en su casilla; después, en millones. */
+const big = (n) => (n < 1e8 ? num(n) : `${(n / 1e6).toLocaleString('es-ES', { maximumFractionDigits: 1 })} M`);
+
 export function renderMetrics(state) {
   const m = state.metrics;
   const kpi = (value, label, title) => h('div', { class: 'kpi', title }, h('b', {}, value), h('span', {}, label));
@@ -11,12 +14,12 @@ export function renderMetrics(state) {
   const amat = [state.amat?.instruction, state.amat?.data];
   const parts = { useful: m.instructions_retired, ...m.cpi_stack };
   const tiles = [
-    kpi(num(m.cycles), 'Ciclo'),
-    kpi(num(m.instructions_retired), 'Instrucciones', 'Instrucciones retiradas en WB'),
+    kpi(big(m.cycles), 'Ciclo', `${num(m.cycles)} ciclos`),
+    kpi(big(m.instructions_retired), 'Instrucciones', `${num(m.instructions_retired)} instrucciones retiradas en WB`),
     kpi(dec(m.cpi), 'CPI', 'Ciclos por instrucción'),
     kpi(dec(m.ipc), 'IPC', 'Instrucciones por ciclo'),
-    kpi(num(stalls), 'Stalls', `Ciclos parados. Datos: ${m.data_stalls} (load-use: ${m.load_use_stalls}). Caché: ${m.cache_stalls}`),
-    kpi(num(m.flushes), 'Flushes', `Instrucciones anuladas en ${m.control_hazards} cambios de rumbo`),
+    kpi(big(stalls), 'Stalls', `Ciclos parados. Datos: ${m.data_stalls} (load-use: ${m.load_use_stalls}). Caché: ${m.cache_stalls}`),
+    kpi(big(m.flushes), 'Flushes', `Instrucciones anuladas en ${m.control_hazards} cambios de rumbo`),
     kpi(pct(m.branch_accuracy), 'Acierto saltos', `${m.branch_mispredictions} fallos de predicción en ${m.branch_total} saltos condicionales`),
     kpi(pct(state.l1i?.hit_rate), 'Aciertos L1I'),
     kpi(pct(state.l1d?.hit_rate), 'Aciertos L1D'),

@@ -27,6 +27,7 @@ let chosen = ''; // ejemplo seleccionado
 // Las operaciones contra el servidor van en cola, de una en una.
 let queue = Promise.resolve();
 let busy = 0;
+let recovering = null;
 
 let running = false;
 let runner = Promise.resolve(); // termina cuando el bucle de ejecución se ha detenido
@@ -86,6 +87,7 @@ function setProgram(p) {
 
 function loaded(res) {
   state = null;
+  views.soc.restarted();
   setProgram(res.program);
   applyState(res.state);
 }
@@ -193,7 +195,9 @@ async function fail(e) {
   running = false;
   if (e instanceof SessionLost) {
     try {
-      await recover(state.config);
+      // La ejecución y los mandos pueden notar la pérdida a la vez: se recupera una sola vez.
+      recovering ??= recover(state.config).finally(() => { recovering = null; });
+      await recovering;
       return;
     } catch (again) {
       e = again;
@@ -211,12 +215,19 @@ async function recover(config) {
   const breakpoints = wasElf ? [] : state.breakpoints;
   const name = store.get('rv32.name') ?? 'programa.s';
   const res = await api.loadAsm(assembled ?? examples[0].source, name, config);
-  if (breakpoints.length) res.state.breakpoints = (await api.breakpoints(breakpoints)).breakpoints;
   loaded(res);
+  await restoreBreakpoints(breakpoints);
   describeState();
   toast(wasElf
     ? 'El servidor perdió esta sesión y con ella el ELF: vuelve a subirlo.'
     : 'El servidor perdió esta sesión. El programa se ha vuelto a cargar desde el principio.', 'error');
+}
+
+/** Repone los breakpoints de un programa recién cargado. */
+async function restoreBreakpoints(pcs) {
+  if (!pcs.length) return;
+  state.breakpoints = (await api.breakpoints(pcs)).breakpoints;
+  listing.update(stagesByPc(), new Set(state.breakpoints), !state.pipeline);
 }
 
 async function assemble(name = store.get('rv32.name') ?? 'programa.s', config = null) {
@@ -239,13 +250,13 @@ async function assemble(name = store.get('rv32.name') ?? 'programa.s', config = 
   }
   const pcs = [];
   for (const i of res.program.listing) if (i.line && lines.delete(origin[i.line - 1])) pcs.push(i.pc);
-  if (pcs.length) res.state.breakpoints = (await api.breakpoints(pcs)).breakpoints;
   assembled = source;
   store.set('rv32.assembled', source);
   editor.markAssembled(source);
   showProblems([]);
   setDirty(editor.value !== source);
   loaded(res);
+  await restoreBreakpoints(pcs);
   describeState();
 }
 
@@ -274,6 +285,7 @@ async function configure(patch) {
     await recover({ ...state.config, ...patch, l1i: { ...state.config.l1i, ...patch.l1i }, l1d: { ...state.config.l1d, ...patch.l1d }, l2: { ...state.config.l2, ...patch.l2 } });
     return;
   }
+  views.soc.restarted();
   applyState(res.state);
   describeState();
 }
@@ -289,6 +301,8 @@ const toggleBreakpoint = (pc) => action(async () => {
 
 // Con F10 mantenido, las repeticiones que llegan con otra petición en curso se descartan.
 const step = () => state && !state.halt && !running && !busy && action(async () => {
+  views.soc.syncButtons();
+  await inputs;
   applyState((await api.step()).state, { forward: true });
   describeState();
 });
@@ -307,6 +321,8 @@ async function runLoop() {
   setStatus('running', 'Ejecutando…');
   let stop = null;
   try {
+    views.soc.syncButtons();
+    await inputs;
     if (turbo) stop = await turboLoop();
     while (running && !turbo && stop === null) {
       const speed = Number($('speed').value);
@@ -337,10 +353,15 @@ function run(fast = false) {
 function feed(send) {
   inputs = inputs.then(async () => {
     const res = await send();
-    if (program && res.program_id !== program.program_id) throw new SessionLost();
+    if (program && res.program_id !== program.program_id) {
+      // Puede ser una carga en curso o una sesión perdida: lo decide el estado, ya en la cola.
+      action(async () => applyState(await api.state(), { forward: true }));
+      return;
+    }
     state.soc = res.soc;
     views.soc.setSoc(res.soc);
-  }).catch((e) => action(() => { throw e; }));
+  }).catch((e) => { action(() => { throw e; }); }); // sin esperar a la cola, que puede esperar a las entradas
+  return inputs;
 }
 
 const nextFrame = () => new Promise((resolve) => {
@@ -414,7 +435,9 @@ function toggleTurbo() {
 }
 
 const reset = () => state && exclusive(async () => {
-  applyState((await api.reset()).state);
+  const res = await api.reset();
+  views.soc.restarted();
+  applyState(res.state);
   describeState();
 });
 

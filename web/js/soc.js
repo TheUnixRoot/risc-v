@@ -32,7 +32,19 @@ export function sevenSegDigits(value) {
 }
 
 const flags = (value, names) => names.filter(([bit]) => value >>> bit & 1).map(([, n]) => n).join(' ') || '–';
-const typing = (el) => el?.closest?.('input, textarea, select, [contenteditable]');
+const typing = (el) => el?.closest?.('input:not([type="checkbox"]), textarea, select, [contenteditable]');
+
+/** Final de `log` que ocupa `bytes` en UTF-8. Un byte no válido llega como U+FFFD y cuenta uno. */
+function lastBytes(log, bytes) {
+  let at = log.length;
+  while (at > 0 && bytes > 0) {
+    const pair = at > 1 && log.codePointAt(at - 2) > 0xffff;
+    at -= pair ? 2 : 1;
+    const c = log.codePointAt(at);
+    bytes -= c < 0x80 || c === 0xfffd ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  }
+  return log.slice(at);
+}
 
 export class SocView {
   /**
@@ -45,6 +57,9 @@ export class SocView {
     this.pixels = new Uint8Array(SIDE * SIDE * 3);
     this.held = new Map(); // bit → conjunto de orígenes que lo mantienen pulsado
     this.sent = 0;
+    this.wanted = null; // interruptores pedidos y aún sin confirmar
+    this.unconfirmed = 0;
+    this.pointer = false; // la última acción fue con el puntero
     this.fetching = null;
     this.stale = false;
     this.cursor = null;
@@ -80,7 +95,8 @@ export class SocView {
       [['1', '1 MHz'], ['2', '2 MHz'], ['4', '4 MHz'], ['8', '8 MHz'], ['16', '16 MHz'], ['0', 'Sin límite']].map(([v, t]) => h('option', { value: v }, t)));
     this.clock.value = '8';
     const grid = h('input', { type: 'checkbox', id: 'fb-grid' });
-    grid.addEventListener('change', () => { this.gridBox.hidden = !grid.checked; });
+    grid.addEventListener('change', () => { this.gridBox.hidden = !grid.checked; this.refocusAfterPointer(); });
+    this.clock.addEventListener('change', () => this.refocusAfterPointer());
     this.fps = h('output', { class: 'fps mono' });
     this.info = h('p', { class: 'inspector mono' });
     this.inspect();
@@ -125,8 +141,7 @@ export class SocView {
       class: 'sw', role: 'switch', 'aria-checked': 'false', 'aria-label': `Interruptor SW${i}`,
       onclick: (e) => {
         this.refocus(e);
-        this.io.switches(this.switchMask() ^ (1 << i));
-        this.switches[i].setAttribute('aria-checked', String(!(this.switchMask() >> i & 1)));
+        this.toggleSwitch(i);
       },
     }, h('i'), h('span', {}, `SW${i}`)));
     this.segments = Array.from({ length: 4 }, () => SEGMENTS.map((d) => s('path', { d })));
@@ -156,7 +171,7 @@ export class SocView {
     });
     return h('section', { class: 'card uart', 'aria-label': 'Terminal UART' },
       h('div', { class: 'card-head' }, h('h3', {}, 'Terminal UART'), this.queued,
-        h('button', { class: 'btn small', title: 'Ocultar la salida mostrada hasta ahora', onclick: () => { this.uartHidden = this.tx.total; this.renderUart(); } }, 'Limpiar')),
+        h('button', { class: 'btn small', title: 'Ocultar la salida mostrada hasta ahora', onclick: (e) => { this.refocus(e); this.uartHidden = this.tx.total; this.renderUart(); } }, 'Limpiar')),
       this.term, form);
   }
 
@@ -181,9 +196,14 @@ export class SocView {
   /** Tras un clic de ratón devuelve el foco a la pantalla, para poder seguir jugando. */
   refocus(e) { if (e.detail > 0) this.stage.focus({ preventScroll: true }); }
 
+  /** Lo mismo para los controles que avisan con `change`, que no dice cómo se accionaron. */
+  refocusAfterPointer() { if (this.pointer) this.stage.focus({ preventScroll: true }); }
+
   get active() { return !this.root.hidden; }
 
   bindKeys() {
+    this.root.addEventListener('pointerdown', () => { this.pointer = true; }, true);
+    this.root.addEventListener('keydown', () => { this.pointer = false; }, true);
     document.addEventListener('keydown', (e) => {
       const bit = KEYS.get(e.code);
       if (bit === undefined || !this.active || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -192,8 +212,8 @@ export class SocView {
       const el = document.activeElement;
       if (el && el !== document.body && !this.root.contains(el)) return;
       if (typing(el)) return;
-      // Espacio y Enter siguen accionando el botón que tenga el foco, y las flechas, el terminal.
-      if (el?.matches?.('button') && bit >= 4) return;
+      // Espacio y Enter siguen accionando el control que tenga el foco, y las flechas, el terminal.
+      if (el?.matches?.('button, input') && bit >= 4) return;
       if (el === this.term && e.code.startsWith('Arrow')) return;
       e.preventDefault();
       if (!e.repeat) this.press(bit, e.code);
@@ -224,9 +244,20 @@ export class SocView {
     this.sendButtons();
   }
 
-  sendButtons() {
+  heldMask() {
     let mask = 0;
     for (const bit of this.held.keys()) mask |= 1 << bit;
+    return mask;
+  }
+
+  /** Al reanudar: retroceder pudo devolver el programa a un momento con otros botones pulsados. */
+  syncButtons() {
+    if (this.soc) this.sent = this.soc.buttons;
+    this.sendButtons();
+  }
+
+  sendButtons() {
+    const mask = this.heldMask();
     if (mask === this.sent) return;
     this.sent = mask;
     this.paintButtons(mask);
@@ -237,7 +268,24 @@ export class SocView {
     this.padButtons.forEach((el, bit) => el.setAttribute('aria-pressed', String(Boolean(mask >> bit & 1))));
   }
 
-  switchMask() { return this.soc?.switches ?? 0; }
+  switchMask() { return this.wanted ?? this.soc?.switches ?? 0; }
+
+  /** Los clics seguidos se acumulan sobre lo pedido, sin esperar a la respuesta de cada uno. */
+  toggleSwitch(i) {
+    this.wanted = this.switchMask() ^ (1 << i);
+    this.unconfirmed++;
+    this.paintSwitches();
+    this.io.switches(this.wanted).then(() => {
+      if (--this.unconfirmed) return;
+      this.wanted = null;
+      this.paintSwitches();
+    });
+  }
+
+  paintSwitches() {
+    const mask = this.switchMask();
+    this.switches.forEach((el, i) => el.setAttribute('aria-checked', String(Boolean(mask >> i & 1))));
+  }
 
   // --- Pintado ----------------------------------------------------------------
 
@@ -296,7 +344,8 @@ export class SocView {
     this.soc = soc;
     this.leds.forEach((el, i) => el.classList.toggle('on', Boolean(soc.leds >> i & 1)));
     this.ledBox.setAttribute('aria-label', `LEDs encendidos: ${this.leds.map((_, i) => i).filter((i) => soc.leds >> i & 1).join(', ') || 'ninguno'}`);
-    this.switches.forEach((el, i) => el.setAttribute('aria-checked', String(Boolean(soc.switches >> i & 1))));
+    this.paintSwitches();
+    this.paintButtons(this.heldMask() | soc.buttons);
     const digits = sevenSegDigits(soc.seven_seg);
     digits.forEach((d, i) => this.segments[i].forEach((seg, b) => seg.classList.toggle('on', d != null && Boolean(DIGITS[d] >> b & 1))));
     this.display.setAttribute('aria-label', `Display: ${digits.map((d) => (d == null ? '' : d.toString(16))).join('')}`);
@@ -306,11 +355,14 @@ export class SocView {
     this.renderMonitor(soc);
   }
 
+  /** El programa vuelve a empezar: lo que «Limpiar» ocultó ya no existe. */
+  restarted() { this.uartHidden = 0; }
+
   renderUart() {
-    // Tras reiniciar el programa el contador vuelve a empezar.
-    if (this.tx.total < this.uartHidden) this.uartHidden = 0;
+    // Oculto no tiene tamaño y perdería el seguimiento del final: se pinta al volver.
+    if (!this.active) return;
     const fresh = this.tx.total - this.uartHidden;
-    const text = fresh >= this.tx.log.length ? this.tx.log : fresh ? this.tx.log.slice(-fresh) : '';
+    const text = this.uartHidden ? lastBytes(this.tx.log, fresh) : this.tx.log;
     if (this.term.textContent === text) return;
     const atEnd = this.term.scrollHeight - this.term.scrollTop - this.term.clientHeight < 30;
     this.term.textContent = text;

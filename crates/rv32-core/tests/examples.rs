@@ -129,9 +129,6 @@ fn run(s: &mut Simulator, max_cycles: u64) {
 
 #[test]
 fn game_of_life_follows_the_rules_on_every_machine() {
-    const BORN: u32 = 0x80FF60;
-    const DIED: u32 = 0x601010;
-    const LIVES: u32 = 0x2080FF;
     let mut sims = machines(source("07_game_of_life_64x64"));
     let mut previous: Option<Vec<u32>> = None;
     for generation in 1..=4 {
@@ -143,32 +140,7 @@ fn game_of_life_follows_the_rules_on_every_machine() {
         assert!(screen.iter().filter(|p| **p != 0).count() > 150);
         if let Some(old) = &previous {
             assert!(screen != *old);
-            // Regla B3/S23 sobre un toro, calculada aparte.
-            let alive = |x: usize, y: usize| matches!(old[y % 64 * 64 + x % 64], BORN | LIVES);
-            for y in 0..64 {
-                for x in 0..64 {
-                    let n = [
-                        (63, 63),
-                        (0, 63),
-                        (1, 63),
-                        (63, 0),
-                        (1, 0),
-                        (63, 1),
-                        (0, 1),
-                        (1, 1),
-                    ]
-                    .iter()
-                    .filter(|(dx, dy)| alive(x + dx, y + dy))
-                    .count();
-                    let expected = match (alive(x, y), n) {
-                        (false, 3) => BORN,
-                        (true, 2 | 3) => LIVES,
-                        (true, _) => DIED,
-                        _ => 0,
-                    };
-                    assert_eq!(screen[y * 64 + x], expected, "({x}, {y})");
-                }
-            }
+            assert_follows_the_rules(old, &screen);
         }
         previous = Some(screen);
     }
@@ -179,6 +151,69 @@ fn game_of_life_follows_the_rules_on_every_machine() {
     frame(&mut s);
     let after = frame(&mut s).iter().filter(|p| **p == BORN).count();
     assert!(after > before + 50, "{before} -> {after}");
+}
+
+const BORN: u32 = 0x80FF60;
+const LIVES: u32 = 0x2080FF;
+
+/// Regla B3/S23 sobre un toro, calculada aparte, con sus colores.
+fn assert_follows_the_rules(old: &[u32], new: &[u32]) {
+    const DIED: u32 = 0x601010;
+    let alive: Vec<bool> = old.iter().map(|p| matches!(*p, BORN | LIVES)).collect();
+    for (at, pixel) in new.iter().enumerate() {
+        let (x, y) = (at % 64, at / 64);
+        let around = (0..9).filter(|i| *i != 4);
+        let near = around.filter(|i| alive[(y + 63 + i / 3) % 64 * 64 + (x + 63 + i % 3) % 64]);
+        let expected = match (alive[at], near.count()) {
+            (false, 3) => BORN,
+            (true, 2 | 3) => LIVES,
+            (true, _) => DIED,
+            _ => 0,
+        };
+        assert_eq!(*pixel, expected, "({x}, {y})");
+    }
+}
+
+/// Celdas vivas de un rectángulo, relativas a su esquina.
+fn living(screen: &[u32], (x0, y0): (usize, usize), (w, h): (usize, usize)) -> Vec<(usize, usize)> {
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter(|(x, y)| matches!(screen[(y0 + y) * 64 + x0 + x], BORN | LIVES))
+        .collect()
+}
+
+/// El mundo inicial muestra lo que promete el ejemplo, y durante un buen rato.
+#[test]
+fn game_of_life_patterns_survive() {
+    let [mut s, ..] = machines(source("07_game_of_life_64x64"));
+    let mut screens = vec![Vec::new()];
+    for _ in 0..301 {
+        screens.push(frame(&mut s));
+    }
+    for g in 1..301 {
+        assert_follows_the_rules(&screens[g], &screens[g + 1]);
+    }
+    // Hay vida que cruza entre el borde inferior y el superior.
+    let row = |g: usize, y: usize| living(&screens[g], (0, y), (64, 1)).len();
+    assert!((1..=301).any(|g| row(g, 0) > 0 && row(g, 63) > 0));
+
+    let gun = |g: usize| living(&screens[g], (0, 0), (38, 11));
+    let pulsar = |g: usize| living(&screens[g], (44, 1), (17, 17));
+    for corner in [(4, 24), (14, 20), (52, 24)] {
+        // Un planeador se repite cada 4 generaciones, una casilla más abajo y a la derecha.
+        let at = |g: usize, d: usize| living(&screens[g], (corner.0 + d, corner.1 + d), (4, 4));
+        assert_eq!(at(1, 0).len(), 5, "planeador de {corner:?}");
+        assert_eq!(at(1, 0), at(5, 1), "planeador de {corner:?}");
+    }
+    assert_eq!(gun(1).len(), 39);
+    assert_eq!(pulsar(1).len(), 56);
+    assert_ne!(gun(1), gun(2));
+    for g in 1..=271 {
+        assert_eq!(gun(g), gun(g + 30), "cañón, generación {g}");
+    }
+    for g in 1..=100 {
+        assert_eq!(pulsar(g), pulsar(g + 3), "púlsar, generación {g}");
+    }
 }
 
 const HEAD: u32 = 0xC0FF40;
@@ -345,6 +380,48 @@ fn timer_demo_runs_two_tasks_at_once() {
         assert_eq!(s.arch().sys.soc.seven_seg(), 40);
         assert_eq!(s.arch().sys.soc.leds(), 1 << 10);
     }
+}
+
+/// El manejador guarda los registros que usa: interrumpir a mitad del pintado no lo estropea.
+#[test]
+fn timer_demo_survives_interrupts_while_painting() {
+    let src = source("09_timer_irq_soc").replace(".eqv PERIODO,    400000", ".eqv PERIODO, 60000");
+    for mut s in machines(&src) {
+        frame(&mut s);
+        let mut ticks = 1;
+        let mut interrupted = 0;
+        for (i, delay) in (43_000..52_000).step_by(300).enumerate() {
+            run(&mut s, delay);
+            let (switches, color) = [(0x07, 0xFC1828), (0xF8, 0x10FCFF)][i % 2];
+            s.with_soc(|soc| soc.set_switches(switches));
+            // En la primera interrupción el fondo puede estar a medias; en la segunda, ya no.
+            let half = frame(&mut s)[..2048]
+                .iter()
+                .filter(|p| **p == color)
+                .count();
+            interrupted += usize::from((1..2048).contains(&half));
+            let screen = frame(&mut s);
+            assert!(screen[..2048].iter().all(|p| *p == color), "{delay}");
+            ticks += 2;
+            assert_eq!(s.arch().sys.soc.seven_seg(), ticks, "{delay}");
+        }
+        assert!(interrupted >= 5, "{interrupted}");
+    }
+}
+
+/// `mtimecmp` es de 64 bits: el programa sigue a su ritmo cuando la mitad baja da la vuelta.
+#[test]
+fn timer_demo_crosses_32_bits() {
+    let src = source("09_timer_irq_soc").replace(".eqv PERIODO,    400000", ".eqv PERIODO, 60000");
+    let [mut s, ..] = machines(&src);
+    frame(&mut s);
+    s.with_soc(|soc| {
+        soc.write(0x0200_BFF8, 4, 0xFFFF_0000);
+        soc.write(0x0200_4000, 4, 0xFFFF_8000);
+    });
+    run(&mut s, 0x8000 + 4 * 60_000 + 30_000);
+    // La de 0xFFFF8000 y las cuatro siguientes, una por periodo.
+    assert_eq!(s.metrics().traps_taken, 1 + 5);
 }
 
 #[test]

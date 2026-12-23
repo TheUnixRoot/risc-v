@@ -239,13 +239,13 @@ dibuja_patron:
         ret
 
 # ------------------------------------------------------------
-# siembra_ruido: en las filas 38 a 59 da vida a una de cada
+# siembra_ruido: en las filas 35 a 49 da vida a una de cada
 # cuatro celdas. Cada número aleatorio de 32 bits vale para 16.
 # ------------------------------------------------------------
 siembra_ruido:
-        li   t0, ANCHO*39+1
-        add  t0, t0, s0         # celda (0, 38)
-        li   t1, 22             # filas
+        li   t0, ANCHO*36+1
+        add  t0, t0, s0         # celda (0, 35)
+        li   t1, 15             # filas
         li   t5, RNG
 1:      li   t2, 4              # grupos de 16 celdas
 2:      lw   t3, 0(t5)          # leer RNG_VALUE lo hace avanzar

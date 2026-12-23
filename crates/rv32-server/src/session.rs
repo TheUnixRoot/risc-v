@@ -7,8 +7,8 @@ use rv32_core::program::Program;
 use rv32_core::simulator::Simulator;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// El cerrojo de cada sesión es asíncrono: las peticiones que esperan turno no ocupan hilos y
 /// una sesión saturada no deja sin servicio a las demás.
@@ -28,7 +28,17 @@ pub struct Session {
     pub name: String,
 }
 
-static NEXT_PROGRAM: AtomicU64 = AtomicU64::new(1);
+/// Identificador para un programa recién cargado. No se repite entre arranques del servidor:
+/// así una página abierta desde antes nota que su sesión ya no existe.
+fn next_program_id() -> u64 {
+    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        // Milisegundos × 1000: por debajo de 2^53, que JavaScript representa sin redondeo.
+        AtomicU64::new(now.map_or(0, |d| d.as_millis() as u64) * 1000 + 1)
+    })
+    .fetch_add(1, Ordering::Relaxed)
+}
 
 impl Session {
     fn new() -> Result<Self, String> {
@@ -42,7 +52,7 @@ impl Session {
         })?;
         Ok(Session {
             sim: Simulator::new(program, SimConfig::default())?,
-            program_id: NEXT_PROGRAM.fetch_add(1, Ordering::Relaxed),
+            program_id: next_program_id(),
             name: example.id.to_owned(),
         })
     }
@@ -58,7 +68,7 @@ impl Session {
             soc.set_buttons(buttons);
         });
         self.sim = sim;
-        self.program_id = NEXT_PROGRAM.fetch_add(1, Ordering::Relaxed);
+        self.program_id = next_program_id();
         self.name = name;
         Ok(())
     }

@@ -126,6 +126,28 @@ async fn invalid_assembly_reports_every_error_and_keeps_the_program() {
     assert_eq!(c.get("/api/state").await.1["program_id"], before);
 }
 
+/// Tras reiniciar el servidor los identificadores no se repiten, y JavaScript los guarda exactos.
+#[tokio::test]
+async fn program_ids_start_from_the_clock() {
+    let millis = || {
+        let now = std::time::SystemTime::now();
+        now.duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let c = Client::new();
+    let first = c.asm("nop").await["program"]["program_id"]
+        .as_u64()
+        .unwrap();
+    let second = c.asm("nop").await["program"]["program_id"]
+        .as_u64()
+        .unwrap();
+    assert!(second > first);
+    // Solo cuenta el arranque: el contador avanza mucho menos de 1000 por milisegundo.
+    assert!(first / 1000 <= millis() && first / 1000 > millis() - 600_000);
+    assert!(second < 1 << 53);
+}
+
 #[tokio::test]
 async fn step_and_step_back() {
     let c = Client::new();

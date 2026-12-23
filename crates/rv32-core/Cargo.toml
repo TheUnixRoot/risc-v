@@ -1,0 +1,16 @@
+[package]
+name = "rv32-core"
+description = "Motor determinista de simulación RV32IM + Zicsr (monociclo, pipeline de 5 etapas y cachés)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

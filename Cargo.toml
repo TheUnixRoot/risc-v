@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/rv32-core", "crates/rv32-server"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+rv32-core = { path = "crates/rv32-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Prohibido en código de producción; los tests lo permiten vía clippy.toml.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

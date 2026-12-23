@@ -1,0 +1,110 @@
+//! Ejecutor monociclo: modo de ejecución y oráculo de referencia del pipeline.
+
+use crate::config::SimConfig;
+use crate::isa::{decode, execute, extend_load, Instr};
+use crate::machine::{Arch, Trap};
+use crate::program::Program;
+use serde::Serialize;
+
+/// Última instrucción ejecutada.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Executed {
+    pub pc: u32,
+    pub raw: u32,
+    pub stall_cycles: u32,
+}
+
+#[derive(Clone)]
+pub struct SingleCycle {
+    pub arch: Arch,
+    pub pc: u32,
+    pub last: Option<Executed>,
+    /// Ciclos perdidos por fallos de caché.
+    pub cache_stalls: u64,
+}
+
+impl SingleCycle {
+    pub fn new(program: &Program, cfg: &SimConfig) -> Self {
+        SingleCycle {
+            arch: Arch::new(program, cfg),
+            pc: program.entry,
+            last: None,
+            cache_stalls: 0,
+        }
+    }
+
+    /// Ejecuta una instrucción completa. No hace nada si el programa ha terminado.
+    pub fn tick(&mut self) {
+        if self.arch.halt.is_some() {
+            return;
+        }
+        self.arch.reg_write = None;
+        self.arch.ebreak = false;
+        let elapsed = self.arch.cycle;
+        self.arch.cycle += 1;
+        let pc = self.pc;
+        let mut raw = 0;
+        let mut stall = 0;
+        match self.run_one(pc, elapsed, &mut raw, &mut stall) {
+            Ok(next) => {
+                self.arch.instret += 1;
+                if self.arch.halt.is_none() {
+                    self.pc = next;
+                }
+            }
+            Err(trap) => self.arch.take_trap(pc, trap),
+        }
+        self.arch.cycle += stall as u64;
+        self.cache_stalls += stall as u64;
+        self.last = Some(Executed {
+            pc,
+            raw,
+            stall_cycles: stall,
+        });
+    }
+
+    fn run_one(
+        &mut self,
+        pc: u32,
+        elapsed: u64,
+        raw: &mut u32,
+        stall: &mut u32,
+    ) -> Result<u32, Trap> {
+        let arch = &mut self.arch;
+        let (word, fetch_stall) = arch.fetch(pc)?;
+        *raw = word;
+        *stall += fetch_stall;
+        let i: Instr = decode(word).ok_or(Trap::IllegalInstruction { raw: word })?;
+        let (a, b) = (arch.regs[i.rs1 as usize], arch.regs[i.rs2 as usize]);
+        let out = execute(&i, pc, a, b);
+        if out.taken && out.next_pc % 4 != 0 {
+            return Err(Trap::MisalignedTarget {
+                target: out.next_pc,
+            });
+        }
+        let width = i.op.access_width();
+        let cycle = arch.cycle;
+        let value = if i.op.is_load() {
+            let (v, s) = arch
+                .sys
+                .load(out.result, width, cycle)
+                .map_err(Trap::Memory)?;
+            *stall += s;
+            Some(extend_load(i.op, v))
+        } else if i.op.is_store() {
+            *stall += arch
+                .sys
+                .store(out.result, width, b, cycle)
+                .map_err(Trap::Memory)?;
+            None
+        } else if i.op.is_system() {
+            arch.commit_system(&i, out.result, elapsed)?
+        } else {
+            Some(out.result)
+        };
+        if let (Some(rd), Some(v)) = (i.dest(), value) {
+            arch.write_reg(rd, v);
+        }
+        Ok(out.next_pc)
+    }
+}

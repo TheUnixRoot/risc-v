@@ -1,1 +1,120 @@
-<!doctype html><title>rv32-studio</title>
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>rv32-studio · Simulador RISC-V</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/app.css">
+  <script type="module" src="/js/main.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1 class="brand"><span class="brand-mark" aria-hidden="true"></span>rv32-studio</h1>
+
+    <div class="group">
+      <label class="visually-hidden" for="example">Ejemplo</label>
+      <select id="example" title="Cargar un programa de ejemplo"></select>
+      <button id="btn-assemble" class="btn primary" title="Ensamblar y reiniciar (Ctrl+Enter)">Ensamblar</button>
+      <button id="btn-elf" class="btn" title="Cargar un ejecutable ELF32 RISC-V">Subir ELF</button>
+      <input id="file-elf" type="file" hidden>
+    </div>
+
+    <div class="group transport" role="toolbar" aria-label="Ejecución">
+      <button id="btn-reset" class="btn icon" title="Reiniciar el programa" aria-label="Reiniciar">
+        <svg viewBox="0 0 16 16"><path d="M3.2 8a4.8 4.8 0 1 0 1.6-3.6M3 2v3h3"/></svg></button>
+      <button id="btn-back" class="btn icon" title="Paso atrás (Mayús+F10)" aria-label="Paso atrás">
+        <svg viewBox="0 0 16 16"><path d="M12 3 5.5 8l6.5 5zM4 3v10"/></svg></button>
+      <button id="btn-step" class="btn icon" title="Avanzar un ciclo (F10)" aria-label="Paso">
+        <svg viewBox="0 0 16 16"><path d="m4 3 6.5 5L4 13zM12 3v10"/></svg></button>
+      <button id="btn-run" class="btn run" title="Ejecutar o pausar (F5)">
+        <svg viewBox="0 0 16 16"><path class="i-play" d="m4.5 3 8 5-8 5z"/><path class="i-pause" d="M5 3v10M11 3v10"/></svg>
+        <span id="run-label">Ejecutar</span></button>
+      <label class="visually-hidden" for="speed">Velocidad</label>
+      <select id="speed" title="Velocidad de la ejecución animada">
+        <option value="1">1 ciclo/s</option>
+        <option value="4">4 ciclos/s</option>
+        <option value="12" selected>12 ciclos/s</option>
+        <option value="30">30 ciclos/s</option>
+        <option value="0">Máxima</option>
+      </select>
+    </div>
+
+    <div class="group end">
+      <output id="status" class="status" data-kind="idle">Conectando…</output>
+      <button id="btn-config" class="btn" title="Configuración del hardware">
+        <svg viewBox="0 0 16 16"><path d="M2 4.5h7M13 4.5h1M2 11.5h1M7 11.5h7"/><circle cx="11" cy="4.5" r="1.8"/><circle cx="5" cy="11.5" r="1.8"/></svg>
+        <span id="config-summary">Hardware</span></button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel left" aria-label="Código">
+      <div class="editor-pane" id="editor-pane">
+        <div class="panel-head">
+          <h2>Código</h2>
+          <span id="file-name" class="muted ellipsis"></span>
+          <span id="dirty" class="tag warn" hidden>sin ensamblar</span>
+        </div>
+        <div id="editor" class="editor">
+          <div class="gutter" id="gutter" aria-hidden="true"></div>
+          <div class="code-area">
+            <pre id="highlight" aria-hidden="true"></pre>
+            <textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-label="Código ensamblador"></textarea>
+          </div>
+        </div>
+        <ul id="problems" class="problems" hidden></ul>
+      </div>
+      <div class="splitter" id="splitter" role="separator" aria-orientation="horizontal" aria-label="Redimensionar" tabindex="0"></div>
+      <div class="listing-pane">
+        <div class="panel-head">
+          <h2>Desensamblado</h2>
+          <span class="muted" id="listing-info"></span>
+        </div>
+        <div class="listing" id="listing" tabindex="0" aria-label="Instrucciones ensambladas"><div id="listing-body"></div></div>
+      </div>
+    </section>
+
+    <section class="panel center" aria-label="Microarquitectura">
+      <div class="tabs" role="tablist">
+        <button role="tab" id="tab-pipeline" aria-controls="view-pipeline" aria-selected="true">Pipeline SVG</button>
+        <button role="tab" id="tab-gantt" aria-controls="view-gantt" aria-selected="false" tabindex="-1">Diagrama Gantt</button>
+        <button role="tab" id="tab-cache" aria-controls="view-cache" aria-selected="false" tabindex="-1">Cachés L1I / L1D</button>
+        <button role="tab" id="tab-memory" aria-controls="view-memory" aria-selected="false" tabindex="-1">Memoria</button>
+      </div>
+      <div class="view" id="view-pipeline" role="tabpanel" aria-labelledby="tab-pipeline"></div>
+      <div class="view" id="view-gantt" role="tabpanel" aria-labelledby="tab-gantt" hidden></div>
+      <div class="view" id="view-cache" role="tabpanel" aria-labelledby="tab-cache" hidden></div>
+      <div class="view" id="view-memory" role="tabpanel" aria-labelledby="tab-memory" hidden></div>
+    </section>
+
+    <section class="panel right" aria-label="Estado">
+      <div id="metrics"></div>
+      <div class="registers">
+        <div class="panel-head">
+          <h2>Registros</h2>
+          <label class="visually-hidden" for="reg-format">Formato</label>
+          <select id="reg-format" class="small">
+            <option value="hex">Hex</option>
+            <option value="dec">Dec con signo</option>
+            <option value="udec">Dec sin signo</option>
+            <option value="bin">Bin</option>
+          </select>
+        </div>
+        <div id="registers" class="reg-grid"></div>
+      </div>
+      <div class="console">
+        <div class="panel-head">
+          <h2>Consola</h2>
+          <button id="btn-clear" class="btn small" title="Ocultar la salida mostrada hasta ahora">Limpiar</button>
+        </div>
+        <pre id="console" tabindex="0" aria-label="Salida del programa"></pre>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="config-dialog" aria-labelledby="config-title"></dialog>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+</body>
+</html>

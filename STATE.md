@@ -8,7 +8,7 @@
 - [x] H2 · Ensamblador, desensamblador, ELF32, ejemplos
 - [x] H3 · Cachés, pipeline, snapshots y test de oro
 - [x] H4 · Servidor axum + API REST + CLI
-- [ ] H5 · Interfaz web
+- [x] H5 · Interfaz web
 - [ ] H6 · Docker, cruzado Windows y CI
 - [ ] H7 · Verificación integral, README, DONE.flag
 

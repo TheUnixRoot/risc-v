@@ -8,7 +8,7 @@ use rv32_core::config::{Mode, PredictorKind, SimConfig};
 use rv32_core::examples;
 use rv32_core::machine::Halt;
 use rv32_core::memory::TEXT_BASE;
-use rv32_core::simulator::{Simulator, StopReason};
+use rv32_core::simulator::{Burst, Simulator, StopReason};
 
 fn full_hardware(mode: Mode) -> SimConfig {
     let mut c = SimConfig {
@@ -195,4 +195,92 @@ fn editing_breakpoints_keeps_the_ones_already_reached() {
     s.set_breakpoints([b]);
     assert_eq!(s.run(100), StopReason::Breakpoint { pc: b });
     assert_eq!(s.run(100), StopReason::Halted);
+}
+
+#[test]
+fn fast_bursts_simulate_exactly_the_same() {
+    let src =
+        "la t0, h\ncsrw mtvec, t0\nli s0, 0x02004000\nli t0, 50\nsw t0, 0(s0)\nsw zero, 4(s0)\n\
+        li t0, 0x80\ncsrw mie, t0\ncsrsi mstatus, 8\nli s1, 0x40040000\n\
+        b: lw t1, 0(s1)\nadd s2, s2, t1\nsw s2, 0(sp)\nj b\n\
+        h: csrr t2, time\naddi t2, t2, 90\nsw t2, 0(s0)\naddi s3, s3, 1\nmret";
+    for mode in [Mode::Single, Mode::Pipeline] {
+        let new = || Simulator::new(asm(src), full_hardware(mode)).unwrap();
+        let (mut a, mut b) = (new(), new());
+        a.run(30_000);
+        let mut left = 30_000;
+        while left > 0 {
+            let fast = left % 2 == 0;
+            let n = left.min(1777);
+            let burst = Burst {
+                max_cycles: n,
+                fast,
+                stop_on_frame_commit: false,
+            };
+            let from = b.arch().cycle;
+            assert_eq!(b.run_burst(&burst, || true), StopReason::MaxCycles);
+            left = left.saturating_sub(b.arch().cycle - from);
+            if fast {
+                assert_eq!(b.view().can_step_back, 0);
+            }
+        }
+        // El monociclo puede pasarse unos ciclos por una penalización: se igualan los pasos.
+        a.step(b.tick_count().saturating_sub(a.tick_count()));
+        b.step(a.tick_count().saturating_sub(b.tick_count()));
+        let strip = |s: &Simulator| {
+            let mut v = serde_json::to_value(s.view()).unwrap();
+            v["can_step_back"] = 0.into();
+            if let Some(p) = v["pipeline"].as_object_mut() {
+                p.remove("gantt");
+            }
+            v
+        };
+        assert_eq!(strip(&a), strip(&b));
+        assert!(a.metrics().traps_taken > 100);
+        // Tras una ráfaga rápida el historial vuelve a funcionar desde ahí.
+        let burst = Burst {
+            max_cycles: 500,
+            fast: true,
+            stop_on_frame_commit: false,
+        };
+        b.run_burst(&burst, || true);
+        let here = b.arch().regs;
+        b.step(100);
+        assert_eq!(b.step_back(1000), 100);
+        assert_eq!(b.arch().regs, here);
+    }
+}
+
+#[test]
+fn bursts_stop_at_frames_and_on_request() {
+    let src =
+        "li s0, 0x40004000\nb: li t0, 300\nw: addi t0, t0, -1\nbnez t0, w\nsw zero, 12(s0)\nj b";
+    for mode in [Mode::Single, Mode::Pipeline] {
+        let cfg = SimConfig {
+            mode,
+            ..Default::default()
+        };
+        let mut s = Simulator::new(asm(src), cfg).unwrap();
+        let burst = Burst {
+            max_cycles: 100_000,
+            fast: true,
+            stop_on_frame_commit: true,
+        };
+        for frame in 1..=3 {
+            assert_eq!(s.run_burst(&burst, || true), StopReason::FrameCommit);
+            assert_eq!(s.arch().sys.soc.frames(), frame);
+        }
+        assert!(s.arch().cycle < 5000);
+        let burst = Burst {
+            stop_on_frame_commit: false,
+            ..burst
+        };
+        let mut calls = 0;
+        let stop = s.run_burst(&burst, || {
+            calls += 1;
+            calls < 3
+        });
+        assert_eq!((stop, calls), (StopReason::MaxCycles, 3));
+        assert!(s.arch().cycle < 10_000);
+    }
 }

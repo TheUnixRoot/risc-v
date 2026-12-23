@@ -4,6 +4,7 @@ pub mod api;
 pub mod assets;
 pub mod cli;
 pub mod session;
+mod soc_api;
 
 use axum::Router;
 use session::Sessions;

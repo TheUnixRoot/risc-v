@@ -293,6 +293,7 @@ fn stop_message(sim: &Simulator, stop: StopReason) -> String {
     match (stop, sim.halt()) {
         (StopReason::Halted, Some(h)) => h.to_string(),
         (StopReason::Ebreak, _) => "detenido en ebreak".into(),
+        (StopReason::FrameCommit, _) => "fotograma confirmado".into(),
         (StopReason::MaxCycles, _) => "se agotó --max-cycles sin terminar".into(),
         (StopReason::Breakpoint { pc }, _) => format!("breakpoint en 0x{pc:08x}"),
         (StopReason::Halted, None) => "terminado".into(),

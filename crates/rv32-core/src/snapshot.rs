@@ -47,6 +47,12 @@ impl<T: Clone> History<T> {
         self.trim(tick);
     }
 
+    /// Olvida el pasado: la historia vuelve a empezar en `tick`.
+    pub fn restart(&mut self, tick: u64, state: &T) {
+        self.points.clear();
+        self.points.push_back((tick, state.clone()));
+    }
+
     fn trim(&mut self, tick: u64) {
         // Se conserva un punto en o antes de `tick - DEPTH`.
         while self.points.len() > MAX_POINTS

@@ -16,7 +16,7 @@
 - [x] H8 · Bus MMIO y periféricos (`soc.rs`): CLINT, framebuffer 64×64, entrada, UART, GPIO, PRNG
 - [x] H9 · Modo máquina: CSR, `mret`, `wfi`, excepciones e interrupciones precisas en los dos motores
 - [x] H10 · Caché L2 unificada, AMAT y coherencia L1D→L2→RAM
-- [ ] H11 · Ráfagas (`/api/run-burst`), framebuffer compacto y endpoints `/api/soc/*`
+- [x] H11 · Ráfagas (`/api/run-burst`), framebuffer compacto y endpoints `/api/soc/*`
 - [ ] H12 · Pestaña «SoC & Pantalla 64×64», L2 en la interfaz y ejemplos 07–10
 - [ ] H13 · Verificación integral v2, Docker, README y `DONE_V2.flag`
 
@@ -45,3 +45,6 @@
 - **`WFI`** retiene WB hasta que `mie & mip != 0`; con `mie = 0` no espera, porque nada podría despertarla. Los ciclos van a la causa `idle` de la pila de CPI y los vaciados por traps y `mret`, a `trap`.
 - **Prueba de precisión** (`golden_interrupts_are_precise`): interrumpe el pipeline al azar, repite en monociclo las mismas interrupciones en la misma posición del programa y compara todo bit a bit.
 - **L2**: con L2 activa, `hit_penalty_cycles` sustituye a la penalización de L1 y `ram_miss_penalty_cycles` se paga por cada línea movida entre L2 y RAM. No es inclusiva. Sin L1, cada acceso va directo a L2. El búfer de escritura ideal de la v1 se mantiene (write-through: 0 ciclos).
+- **Pantalla por la API**: RGB de 24 bits en base64 (16 KiB). `version` es un hash del contenido; el cliente lo devuelve en `since` y recibe `dirty: false` sin píxeles si no ha cambiado. No hay estado por cliente en el servidor.
+- **Modo rápido**: `run_burst(fast)` no guarda historial ni Gantt; el historial vuelve a empezar al final de la ráfaga.
+- **Botones**: `/api/soc/input` sin `key` encola la tecla de cada botón recién pulsado (W, S, A, D, espacio, salto de línea).

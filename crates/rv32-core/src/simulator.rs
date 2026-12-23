@@ -60,7 +60,23 @@ pub enum StopReason {
     },
     Ebreak,
     MaxCycles,
+    /// El programa ha escrito en `FB_COMMIT`.
+    FrameCommit,
 }
+
+/// Opciones de [`Simulator::run_burst`].
+#[derive(Clone, Copy, Debug)]
+pub struct Burst {
+    pub max_cycles: u64,
+    /// No guardar historial ni diagrama espacio-tiempo: no se podrá retroceder más allá del
+    /// final de la ráfaga. La simulación es exactamente la misma.
+    pub fast: bool,
+    /// Parar en cuanto se confirme un fotograma.
+    pub stop_on_frame_commit: bool,
+}
+
+/// Cada cuántos ticks pregunta [`Simulator::run_burst`] si debe seguir.
+const BURST_CHECK: u64 = 1024;
 
 /// Máquina simulada completa.
 #[derive(Clone)]
@@ -191,7 +207,37 @@ impl Simulator {
     /// En monociclo un breakpoint detiene antes de ejecutar la instrucción. En el pipeline, al
     /// terminar su ID: el momento en que deja de ser especulativa respecto a los saltos.
     pub fn run(&mut self, max_cycles: u64) -> StopReason {
+        let burst = Burst {
+            max_cycles,
+            fast: false,
+            stop_on_frame_commit: false,
+        };
+        self.run_burst(&burst, || true)
+    }
+
+    /// Como [`Simulator::run`], con más control. `keep_going` se consulta de vez en cuando; si
+    /// devuelve `false`, la ráfaga termina antes de tiempo con [`StopReason::MaxCycles`].
+    pub fn run_burst(&mut self, burst: &Burst, keep_going: impl FnMut() -> bool) -> StopReason {
+        if !burst.fast {
+            return self.run_loop(burst, keep_going);
+        }
+        self.set_gantt(false);
+        let stop = self.run_loop(burst, keep_going);
+        self.set_gantt(true);
+        self.history.restart(self.tick, &self.engine);
+        stop
+    }
+
+    fn set_gantt(&mut self, on: bool) {
+        if let Engine::Pipeline(m) = &mut self.engine {
+            m.set_gantt(on);
+        }
+    }
+
+    fn run_loop(&mut self, burst: &Burst, mut keep_going: impl FnMut() -> bool) -> StopReason {
+        let max_cycles = burst.max_cycles;
         let start = self.arch().cycle;
+        let mut until_check = BURST_CHECK;
         if let Engine::Single(m) = &self.engine {
             if self.tick == 0 && !self.entry_notified && self.breakpoints.contains(&m.pc) {
                 self.entry_notified = true;
@@ -208,7 +254,19 @@ impl Simulator {
             if self.arch().cycle - start >= max_cycles {
                 return StopReason::MaxCycles;
             }
-            self.advance();
+            until_check -= 1;
+            if until_check == 0 {
+                if !keep_going() {
+                    return StopReason::MaxCycles;
+                }
+                until_check = BURST_CHECK;
+            }
+            let frames = self.arch().sys.soc.frames();
+            self.engine.tick();
+            self.tick += 1;
+            if !burst.fast {
+                self.history.record(self.tick, &self.engine);
+            }
             match &self.engine {
                 Engine::Single(m) => {
                     if m.arch.halt.is_none() && self.breakpoints.contains(&m.pc) {
@@ -227,6 +285,9 @@ impl Simulator {
             }
             if self.arch().ebreak {
                 return StopReason::Ebreak;
+            }
+            if burst.stop_on_frame_commit && self.arch().sys.soc.frames() != frames {
+                return StopReason::FrameCommit;
             }
         }
     }
@@ -295,10 +356,7 @@ impl Simulator {
             pc,
             registers: arch.regs,
             register_write: arch.reg_write,
-            halt: arch.halt.map(|h| HaltView {
-                message: h.to_string(),
-                halt: h,
-            }),
+            halt: arch.halt.map(HaltView::from),
             ebreak: arch.ebreak,
             metrics: self.metrics(),
             pipeline,
@@ -347,6 +405,15 @@ pub struct HaltView {
     #[serde(flatten)]
     pub halt: Halt,
     pub message: String,
+}
+
+impl From<Halt> for HaltView {
+    fn from(halt: Halt) -> Self {
+        HaltView {
+            message: halt.to_string(),
+            halt,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

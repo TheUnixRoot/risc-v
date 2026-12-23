@@ -286,6 +286,8 @@ pub struct Pipeline {
     issued: Option<(u64, u32)>,
     /// Siguiente instrucción en orden de programa tras la última retirada.
     commit_pc: u32,
+    /// Anotar el diagrama espacio-tiempo.
+    gantt_on: bool,
 }
 
 /// Valor disponible para adelantar desde WB.
@@ -309,6 +311,7 @@ impl Pipeline {
             rows: VecDeque::new(),
             issued: None,
             commit_pc: program.entry,
+            gantt_on: true,
         }
     }
 
@@ -320,6 +323,15 @@ impl Pipeline {
     /// Instrucción emitida a EX en el último tick. Ya no es especulativa respecto a saltos.
     pub fn issued(&self) -> Option<(u64, u32)> {
         self.issued
+    }
+
+    /// Activa o desactiva el diagrama espacio-tiempo. Al desactivarlo se borra: retomarlo con
+    /// filas antiguas dejaría huecos.
+    pub fn set_gantt(&mut self, on: bool) {
+        self.gantt_on = on;
+        if !on {
+            self.rows.clear();
+        }
     }
 
     /// En el último tick se vació el pipeline por un trap, una interrupción o `MRET`.
@@ -398,7 +410,9 @@ impl Pipeline {
                 },
             },
         }
-        self.record_gantt();
+        if self.gantt_on {
+            self.record_gantt();
+        }
         self.arch.sys.soc.now = self.arch.cycle;
     }
 

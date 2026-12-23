@@ -1,6 +1,7 @@
 //! API REST bajo `/api`.
 
 use crate::session::{valid_id, Session, Sessions, Shared, DEFAULT_SESSION};
+use crate::soc_api;
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Query, Request};
@@ -27,7 +28,7 @@ use std::time::{Duration, Instant};
 pub const MAX_CYCLES_PER_REQUEST: u64 = 100_000;
 /// Tiempo máximo simulando por petición. Solo se alcanza con programas que imprimen cadenas
 /// enormes sin parar; la respuesta indica entonces menos pasos de los pedidos.
-const MAX_RUN_TIME: Duration = Duration::from_secs(2);
+pub(crate) const MAX_RUN_TIME: Duration = Duration::from_secs(2);
 /// Cada cuántos ciclos se comprueba [`MAX_RUN_TIME`].
 const RUN_SLICE: u64 = 500;
 /// Tamaño máximo de una petición (los ELF son lo más grande que se sube).
@@ -51,6 +52,11 @@ pub fn router(sessions: Arc<Sessions>) -> Router {
         .route("/run", post(run))
         .route("/reset", post(reset))
         .route("/breakpoints", post(breakpoints))
+        .route("/run-burst", post(soc_api::run_burst))
+        .route("/soc/framebuffer", get(soc_api::framebuffer))
+        .route("/soc/input", post(soc_api::input))
+        .route("/soc/uart/send", post(soc_api::uart_send))
+        .route("/soc/switches", post(soc_api::switches))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "ruta de la API desconocida") })
         .method_not_allowed_fallback(|| async {
             ApiError::new(
@@ -97,14 +103,14 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
         ApiError {
             status,
             message: message.into(),
             diagnostics: Vec::new(),
         }
     }
-    fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
     fn internal(message: impl Into<String>) -> Self {
@@ -150,7 +156,7 @@ impl From<QueryRejection> for ApiError {
 }
 
 /// Cuerpo JSON. Un cuerpo vacío equivale a `{}`, de modo que `curl -X POST …/step` funciona.
-struct Body<T>(T);
+pub(crate) struct Body<T>(pub(crate) T);
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
     type Rejection = ApiError;
@@ -211,7 +217,7 @@ impl<'de> Deserialize<'de> for Address {
 }
 
 /// Sesión indicada por la cabecera `X-Session-Id`.
-struct Current(Shared);
+pub(crate) struct Current(Shared);
 
 impl FromRequestParts<Arc<Sessions>> for Current {
     type Rejection = ApiError;
@@ -231,7 +237,7 @@ impl FromRequestParts<Arc<Sessions>> for Current {
 
 impl Current {
     /// Ejecuta `f` con la sesión bloqueada, fuera de los hilos de E/S.
-    async fn with<T: Send + 'static>(
+    pub(crate) async fn with<T: Send + 'static>(
         self,
         f: impl FnOnce(&mut Session) -> Result<T, ApiError> + Send + 'static,
     ) -> Result<T, ApiError> {
@@ -333,7 +339,7 @@ fn program_info(s: &Session) -> ProgramInfo {
 }
 
 /// Serializa dentro del hilo bloqueante: un estado grande no debe ocupar el de E/S.
-fn reply(value: &impl Serialize) -> Result<Response, ApiError> {
+pub(crate) fn reply(value: &impl Serialize) -> Result<Response, ApiError> {
     let body = serde_json::to_vec(value)
         .map_err(|e| ApiError::internal(format!("no se pudo serializar la respuesta: {e}")))?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())

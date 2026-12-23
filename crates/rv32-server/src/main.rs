@@ -61,8 +61,10 @@ fn serve(args: ServeArgs, try_next_ports: bool) -> Result<u8, String> {
             .map_err(|e| format!("dirección local desconocida: {e}"))?;
         let url = browser_url(addr);
         // Una sola línea fácil de analizar por scripts, con volcado inmediato.
-        println!("rv32-studio escuchando en {url}  (Ctrl+C para salir)");
-        let _ = std::io::stdout().flush();
+        // Que no se pueda escribir no impide servir.
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "rv32-studio escuchando en {url}  (Ctrl+C para salir)");
+        let _ = out.flush();
         if args.open {
             open_browser(&url);
         }

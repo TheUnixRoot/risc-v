@@ -349,7 +349,10 @@ async fn malformed_requests() {
             post(Some("text/plain"), "{\"source\": \"nop\"}"),
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
         ),
-        (post(None, "{\"source\": \"nop\"}"), StatusCode::OK),
+        (
+            post(None, "{\"source\": \"nop\"}"),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
         (
             post(
                 json_ct,
@@ -448,5 +451,43 @@ async fn run_and_step_have_a_time_limit() {
         let steps = v["steps"].as_u64().unwrap();
         assert!(steps > 0 && steps <= 100_000);
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn other_web_sites_cannot_drive_the_simulator() {
+    let c = Client::new();
+    let post = |path: &str, headers: &[(&str, &str)], body: &'static str| {
+        let mut req = Request::post(path).header("host", "localhost:8080");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.body(Body::from(body)).unwrap()
+    };
+    let status = |req| async { c.send(req).await.0 };
+    let nop = r#"{"source":"nop"}"#;
+    let json = ("content-type", "application/json");
+    // Un cuerpo sin tipo no es JSON; una petición vacía no lo necesita.
+    assert_eq!(status(post("/api/load/asm", &[], nop)).await, 415);
+    assert_eq!(status(post("/api/step", &[], "")).await, 200);
+    for (header, value, want) in [
+        ("sec-fetch-site", "cross-site", 403),
+        ("sec-fetch-site", "same-site", 403),
+        ("sec-fetch-site", "same-origin", 200),
+        ("origin", "https://evil.example", 403),
+        ("origin", "null", 403),
+        ("origin", "http://localhost:8080", 200),
+    ] {
+        let extra = (header, value);
+        assert_eq!(
+            status(post("/api/load/asm", &[json, extra], nop)).await,
+            want,
+            "{extra:?}"
+        );
+        assert_eq!(
+            status(post("/api/reset", &[extra], "")).await,
+            want,
+            "{extra:?}"
+        );
     }
 }

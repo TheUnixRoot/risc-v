@@ -95,7 +95,7 @@ pub fn handle(
         }
         17 | 93 => Ok(Outcome::Exit(a0 as i32)),
         34 => print(format!("0x{a0:08x}")),
-        35 => print(format!("0b{a0:032b}")),
+        35 => print(format!("{a0:032b}")),
         36 => print(a0.to_string()),
         // write(fd, buf, len) de Linux, útil para ELF compilados con gcc/clang.
         64 if a0 == 1 || a0 == 2 => {

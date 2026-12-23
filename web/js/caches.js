@@ -90,7 +90,9 @@ export class CacheView {
     const head = h('tr', {}, h('th', {}, 'Set'));
     for (let w = 0; w < ways; w++) {
       head.append(h('th', { class: 'way-start', title: 'Valid' }, ways > 1 ? `V${w}` : 'V'), h('th', { title: 'Dirty' }, 'D'), h('th', {}, 'Tag'),
-        h('th', { title: 'Orden de reemplazo: 0 = más reciente; el mayor es la próxima víctima' }, c.config.replacement === 'fifo' ? 'FIFO' : 'LRU'));
+        c.config.replacement === 'random'
+          ? h('th', { title: 'Antigüedad de uso: 0 = más reciente. Con el conjunto lleno, la víctima se elige al azar' }, 'Uso')
+          : h('th', { title: 'Orden de reemplazo: 0 = más reciente; el mayor es la próxima víctima' }, c.config.replacement === 'fifo' ? 'FIFO' : 'LRU'));
     }
     const rows = [];
     for (let i = page * PAGE; i < Math.min(sets, (page + 1) * PAGE); i++) {

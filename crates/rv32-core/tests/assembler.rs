@@ -478,3 +478,153 @@ fn small_input_cannot_exhaust_the_machine() {
     assert_eq!((line, msg.contains("no definido")), (1, true), "{msg}");
     assert!(start.elapsed().as_secs() < 10);
 }
+
+/// Formas que acepta RARS y que no son sintaxis de GNU as.
+#[test]
+fn rars_eqv_is_a_textual_substitution() {
+    let src = "
+        .eqv N 10
+        .eqv M, N
+        .eqv PTR s0
+        .eqv FRAME 4(sp)
+        .eqv MSG \"hola\"
+        .eqv PAIR 7, 8
+        .data
+        m: .ascii MSG
+        p: .word PAIR
+        .text
+        li PTR, M
+        sw PTR, FRAME
+    ";
+    assert_eq!(dis(src), ["addi s0, zero, 10", "sw s0, 4(sp)"]);
+    assert_eq!(data(src, 12), *b"hola\x07\0\0\0\x08\0\0\0");
+    assert_eq!(error(".eqv A").2, "falta el valor de «A»");
+    assert_eq!(error(".eqv t0 5").1, 6);
+    // El error señala dónde se usa el nombre.
+    let (line, col, _) = error(".eqv F 4(sp)\naddi a0, F, 1");
+    assert_eq!((line, col), (2, 10));
+    // Ni una definición enorme ni miles de usos agotan la memoria.
+    let bomb = format!(
+        ".eqv A {}1\n.data\n{}",
+        "1,".repeat(5000),
+        ".byte A\n".repeat(1000)
+    );
+    assert!(error(&bomb).2.contains("demasiado"));
+}
+
+#[test]
+fn rars_data_lists() {
+    let words = |src: &str, want: &[i32]| {
+        let bytes: Vec<u8> = want.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(data(src, bytes.len()), bytes, "{src}");
+    };
+    words(".data\n.word 1 2 3", &[1, 2, 3]);
+    words(".data\n.word 1 2 -3 +4", &[1, 2, -3, 4]);
+    words(".data\n.word 5 - 3, 5-3, (5 -3)", &[2, 2, 2]);
+    words(
+        ".data\nx: .word 1, 2, # fila\n 3, 4\n\n -5 6\n.word 7",
+        &[1, 2, 3, 4, -5, 6, 7],
+    );
+    assert_eq!(data(".data\n.asciz \"ab\" \"c\"\n\"d\"", 7), *b"ab\0c\0d\0");
+    assert_eq!(data(".data\n.byte 'a' 'b'\n'c'", 3), *b"abc");
+    // Fuera de una lista, un número suelto sigue siendo un error.
+    assert_eq!(error(".data\n.word 1\n.text\n2").0, 4);
+    assert_eq!(error("nop\n2").0, 2);
+}
+
+#[test]
+fn rars_align_moves_the_label_before_it() {
+    let addr = |src: &str| asm(src).symbols["arr"] - DATA_BASE;
+    assert_eq!(addr(".data\n.asciz \"abc?\"\narr: .align 2\n.space 4"), 8);
+    assert_eq!(addr(".data\n.asciz \"abc?\"\narr:\n.align 2\n.space 4"), 8);
+    // GNU as: la etiqueta queda antes del relleno.
+    assert_eq!(addr(".data\n.byte 1\narr: .balign 4\n.space 4"), 1);
+}
+
+#[test]
+fn rars_section_addresses() {
+    let p = asm(".data 0x10010000\nx: .word 9\n.text 0x00400000\nla a0, x\n.text 0x400010\nf: nop");
+    assert_eq!(p.symbols["x"], 0x1001_0000);
+    assert_eq!(p.symbols["f"], TEXT_BASE + 16);
+    assert_eq!(
+        p.build_memory(false).read_u32(TEXT_BASE + 8),
+        0x13,
+        "el hueco se rellena con nop"
+    );
+    for bad in [
+        ".data 0x20000000",
+        ".data 0",
+        ".text 0x400002",
+        ".data 0x10000004\n.data 0x10000000",
+        ".bss 0x10000000",
+        ".data -1",
+    ] {
+        error(bad);
+    }
+}
+
+#[test]
+fn rars_pseudo_instructions_and_immediates() {
+    let cases: &[(&str, &[&str])] = &[
+        ("b 8", &["jal zero, 8"]),
+        ("sext.b a0, a1", &["slli a0, a1, 24", "srai a0, a0, 24"]),
+        ("sext.h a0, a1", &["slli a0, a1, 16", "srai a0, a0, 16"]),
+        ("zext.h a0, a1", &["slli a0, a1, 16", "srli a0, a0, 16"]),
+        ("jr t0, 8", &["jalr zero, 8(t0)"]),
+        ("jalr t0, 4", &["jalr ra, 4(t0)"]),
+        ("jalr t0, t1", &["jalr t0, 0(t1)"]),
+        ("sw t1, -100", &["sw t1, -100(zero)"]),
+        ("andi a0, a0, 0xFFFFFFF0", &["andi a0, a0, -16"]),
+        ("xori a0, a0, 0xffffffff", &["xori a0, a0, -1"]),
+        ("lw a0, 0xfffffffc(sp)", &["lw a0, -4(sp)"]),
+        ("addi a0, a0, 0xfffff800", &["addi a0, a0, -2048"]),
+    ];
+    for (src, want) in cases {
+        assert_eq!(dis(src), *want, "{src}");
+    }
+    for bad in [
+        "andi a0, a0, 0xfffff7ff",
+        "andi a0, a0, 2048",
+        "sw t0, x\nx: nop",
+    ] {
+        error(bad);
+    }
+}
+
+#[test]
+fn undefined_symbols_are_reported_next_to_syntax_errors() {
+    let e = assemble(
+        "li a0,1\n\tbeq a0,a1,noexiste\n\tj nada\n\tbadop\n\tj 1f\n\tcsrr a0, mcycle\n\tj ok\nok:",
+    )
+    .expect_err("hay errores");
+    let at: Vec<_> = e.iter().map(|e| (e.line, e.column)).collect();
+    assert_eq!(at, [(2, 12), (3, 4), (4, 2), (5, 4)]);
+    // Sin errores en cascada cuando lo que falla es la definición.
+    let e = assemble(".equ N 5\nli a0, N").expect_err("falta la coma");
+    assert_eq!(e.len(), 1);
+    let src = format!("j fin\n{}fin: nop", "badop\n".repeat(500));
+    let e = assemble(&src).expect_err("hay errores");
+    assert!(e.iter().all(|e| !e.message.contains("fin")));
+}
+
+#[test]
+fn a_bad_base_register_is_named() {
+    assert_eq!(
+        error("lw a0, 4(b1)"),
+        (1, 10, "se esperaba un registro".into())
+    );
+    assert_eq!(
+        error("lw a0, 0(5)"),
+        (1, 10, "se esperaba un registro".into())
+    );
+    assert_eq!(error("lw a0, 4(sp").2, "se esperaba «)»");
+}
+
+#[test]
+fn addresses_outside_the_section_do_not_overflow() {
+    let src = ".data\narr: .word 1,2,3\n.equ prev, arr-4\n.text\nla t0, prev\nlw a0, 4(t0)";
+    assert_eq!(run_single(&asm(src)).arch.regs[10], 1);
+    let _ = assemble(
+        ".data\narr: .word 1\n.equ big, arr+(0x7fffffff<<32)+0xffffffff\n.text\nla t0, big",
+    );
+}

@@ -5,7 +5,8 @@ use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Query, Request};
 use axum::http::request::Parts;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -58,7 +59,29 @@ pub fn router(sessions: Arc<Sessions>) -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(axum::middleware::from_fn(same_origin))
         .with_state(sessions)
+}
+
+/// Impide que otra página web abierta en el mismo navegador maneje el simulador. Los clientes
+/// que no son navegadores no envían estas cabeceras y pasan sin más.
+async fn same_origin(req: Request, next: Next) -> Response {
+    if req.method() == Method::POST && from_other_site(req.headers()) {
+        return ApiError::new(StatusCode::FORBIDDEN, "petición desde otro sitio web")
+            .into_response();
+    }
+    next.run(req).await
+}
+
+fn from_other_site(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    match (text("sec-fetch-site"), text("origin")) {
+        (Some(site), _) => !matches!(site, "same-origin" | "none"),
+        (None, Some(origin)) => origin
+            .split_once("://")
+            .is_none_or(|(_, host)| Some(host) != text("host")),
+        (None, None) => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -132,25 +155,19 @@ struct Body<T>(T);
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
     type Rejection = ApiError;
     async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
-        let typed = req.headers().contains_key(header::CONTENT_TYPE);
-        if typed {
-            // Exigir application/json impide además que otra web envíe formularios.
-            let (parts, body) = req.into_parts();
-            let is_json = parts
-                .headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim_start().starts_with("application/json"));
-            let bytes = Bytes::from_request(Request::from_parts(parts, body), state).await?;
-            if !is_json && !bytes.is_empty() {
-                return Err(ApiError::new(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "se esperaba Content-Type: application/json",
-                ));
-            }
-            return parse(&bytes);
+        let is_json = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim_start().starts_with("application/json"));
+        let bytes = Bytes::from_request(req, state).await?;
+        if !is_json && !bytes.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "se esperaba Content-Type: application/json",
+            ));
         }
-        parse(&Bytes::from_request(req, state).await?)
+        parse(&bytes)
     }
 }
 

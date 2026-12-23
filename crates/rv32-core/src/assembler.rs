@@ -40,6 +40,8 @@ impl std::error::Error for AsmError {}
 const MAX_ERRORS: usize = 50;
 /// Límite de operadores y anidamiento por expresión: acota la recursión.
 const MAX_EXPR_NODES: usize = 200;
+/// Caracteres que pueden añadir en total las sustituciones de `.eqv`.
+const MAX_EXPANSION: usize = 1 << 20;
 /// Longitud máxima de un nombre: se repite en cada instrucción del listado que lo usa.
 const MAX_NAME: usize = 255;
 
@@ -58,6 +60,17 @@ enum Tok {
     Reloc(String),
     Punct(&'static str),
     Other(char),
+}
+
+impl Tok {
+    /// Tamaño aproximado, en caracteres.
+    fn weight(&self) -> usize {
+        1 + match self {
+            Tok::Ident(s) | Tok::Reloc(s) => s.len(),
+            Tok::Str(s) => s.len(),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +294,18 @@ enum Expr {
 }
 
 impl Expr {
+    fn for_each_symbol(&self, f: &mut impl FnMut(&str, usize)) {
+        match self {
+            Expr::Num(_) | Expr::Dot => {}
+            Expr::Sym(name, col) => f(name, *col),
+            Expr::Unary(_, e) | Expr::Reloc(_, e, _) => e.for_each_symbol(f),
+            Expr::Bin(_, a, b, _) => {
+                a.for_each_symbol(f);
+                b.for_each_symbol(f);
+            }
+        }
+    }
+
     /// Primer símbolo de la expresión que aún no está en `known`.
     fn first_missing(&self, known: &HashMap<String, Value>) -> Option<&str> {
         match self {
@@ -313,6 +338,7 @@ struct Parser<'a> {
     locals: &'a LocalCounts,
     nodes: usize,
     in_reloc: bool,
+    in_list: bool,
     /// Columna a la que atribuir los errores de "falta algo al final".
     end: usize,
 }
@@ -325,6 +351,7 @@ impl<'a> Parser<'a> {
             locals,
             nodes: 0,
             in_reloc: false,
+            in_list: false,
             end: toks.last().map_or(0, |t| t.end),
         }
     }
@@ -402,7 +429,9 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Reloc(kind, Box::new(e), col))
             }
             Tok::Punct("(") => {
+                let in_list = std::mem::replace(&mut self.in_list, false);
                 let e = self.expr(0)?;
+                self.in_list = in_list;
                 self.expect(")")?;
                 Ok(e)
             }
@@ -424,6 +453,8 @@ impl<'a> Parser<'a> {
         let mut lhs = self.primary()?;
         while let Some(Tok::Punct(p)) = self.peek() {
             let prec = match *p {
+                "+" | "-" if self.starts_signed_number() => break,
+                // Precedencia de C, como Ripes; GNU as usa otra para `<<`, `&`, `|` y `^`.
                 "|" => 1,
                 "^" => 2,
                 "&" => 3,
@@ -441,6 +472,19 @@ impl<'a> Parser<'a> {
             lhs = Expr::Bin(p, Box::new(lhs), Box::new(rhs), col);
         }
         Ok(lhs)
+    }
+
+    /// En una lista de datos, `1 -2` son dos valores (RARS) y `a - 2` o `a-2`, uno.
+    fn starts_signed_number(&self) -> bool {
+        let [Some(before), Some(sign), Some(after)] =
+            [self.pos.wrapping_sub(1), self.pos, self.pos + 1].map(|k| self.toks.get(k))
+        else {
+            return false;
+        };
+        self.in_list
+            && before.end < sign.start
+            && sign.end == after.start
+            && matches!(after.tok, Tok::Num(_))
     }
 
     fn register(&mut self) -> Option<u8> {
@@ -476,10 +520,17 @@ impl<'a> Parser<'a> {
             return Ok(Operand::Mem(Expr::Num(0), b));
         }
         let e = self.expr(0)?;
-        Ok(match self.base_register() {
-            Some(b) => Operand::Mem(e, b),
-            None => Operand::Expr(e),
-        })
+        if let Some(b) = self.base_register() {
+            return Ok(Operand::Mem(e, b));
+        }
+        if self.eat("(") {
+            let col = self.col();
+            return match self.register() {
+                None => err(col, "se esperaba un registro"),
+                Some(_) => err(self.col(), "se esperaba «)»"),
+            };
+        }
+        Ok(Operand::Expr(e))
     }
 
     /// Lista de operandos. Como en RARS, la coma es opcional después de un registro.
@@ -505,9 +556,11 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    /// Expresiones separadas por comas, con repetición opcional `valor : veces` (RARS).
+    /// Expresiones con repetición opcional `valor : veces`. Como en RARS, la coma entre
+    /// elementos es opcional y puede sobrar una al final.
     fn data_list(&mut self) -> ColResult<Vec<(Expr, usize, Option<Expr>)>> {
         let mut out = Vec::new();
+        self.in_list = true;
         loop {
             self.nodes = 0;
             let col = self.col();
@@ -518,10 +571,10 @@ impl<'a> Parser<'a> {
                 None
             };
             out.push((e, col, times));
+            self.eat(",");
             if self.at_end() {
                 return Ok(out);
             }
-            self.expect(",")?;
         }
     }
 }
@@ -567,6 +620,13 @@ struct Value {
     sec: Option<Sec>,
 }
 
+fn undefined(name: &str) -> String {
+    match name.split_once(" #") {
+        Some((n, _)) => format!("no hay ninguna etiqueta «{n}:» posterior"),
+        None => format!("símbolo no definido: {name}"),
+    }
+}
+
 struct EvalCtx<'a> {
     symbols: &'a HashMap<String, Value>,
     /// Bases definitivas de las secciones; `None` durante la primera pasada.
@@ -579,7 +639,7 @@ impl EvalCtx<'_> {
     fn place(&self, v: Value) -> Value {
         match (v.sec, self.bases) {
             (Some(s), Some(b)) => Value {
-                v: v.v + b.get(&s).copied().unwrap_or(0) as i64,
+                v: v.v.wrapping_add(b.get(&s).copied().unwrap_or(0) as i64),
                 sec: v.sec,
             },
             _ => v,
@@ -593,10 +653,7 @@ impl EvalCtx<'_> {
             Expr::Dot => Ok(self.place(self.dot)),
             Expr::Sym(name, col) => match self.symbols.get(name) {
                 Some(v) => Ok(self.place(*v)),
-                None => match name.split_once(" #") {
-                    Some((n, _)) => err(*col, format!("no hay ninguna etiqueta «{n}:» posterior")),
-                    None => err(*col, format!("símbolo no definido: {name}")),
-                },
+                None => err(*col, undefined(name)),
             },
             Expr::Unary(op, e) => {
                 let v = self.eval(e)?;
@@ -737,6 +794,13 @@ struct Assembler {
     globals: HashSet<String>,
     locals: LocalCounts,
     pending_labels: Vec<String>,
+    eqvs: HashMap<String, Vec<Token>>,
+    /// Caracteres añadidos hasta ahora por los `.eqv`.
+    expanded: usize,
+    /// Directiva de datos que puede continuar en la línea siguiente (RARS).
+    continued: Option<String>,
+    /// Hubo una línea ilegible o un `.equ` erróneo: pueden faltar símbolos.
+    definitions_failed: bool,
     stmts: Vec<Stmt>,
     deferred: Vec<DeferredEqu>,
     /// Desplazamiento en `.text` del auipc → expresión de su `%pcrel_hi`.
@@ -755,6 +819,10 @@ pub fn assemble(source: &str) -> Result<Program, Vec<AsmError>> {
         globals: HashSet::new(),
         locals: HashMap::new(),
         pending_labels: Vec::new(),
+        eqvs: HashMap::new(),
+        expanded: 0,
+        continued: None,
+        definitions_failed: false,
         stmts: Vec::new(),
         deferred: Vec::new(),
         pcrel_hi: HashMap::new(),
@@ -785,7 +853,8 @@ impl Assembler {
     }
 
     fn process_line(&mut self, text: &str) -> ColResult<()> {
-        let toks = lex(text)?;
+        let toks = lex(text).inspect_err(|_| self.definitions_failed = true)?;
+        let toks = self.expand_eqvs(toks)?;
         let chars: Vec<char> = text.chars().collect();
         for part in toks.split(|t| t.tok == Tok::Punct(";")) {
             self.statement(part, &chars)?;
@@ -816,12 +885,23 @@ impl Assembler {
             return Ok(());
         };
         let Tok::Ident(name) = &head.tok else {
+            let value = matches!(head.tok, Tok::Num(_) | Tok::Str(_) | Tok::Punct("-" | "+"));
+            if let Some(name) = self.continued.clone().filter(|_| value) {
+                return self.directive(&name, head, toks);
+            }
             return err(head.start, "se esperaba una instrucción o directiva");
         };
         let name = name.to_ascii_lowercase();
         if name.starts_with('.') {
-            return self.directive(&name, head, rest);
+            let data = [".word", ".half", ".byte", ".ascii", ".asciz", ".string"];
+            self.continued = data.contains(&name.as_str()).then(|| name.clone());
+            let result = self.directive(&name, head, rest);
+            if matches!(name.as_str(), ".equ" | ".set" | ".eqv") {
+                self.definitions_failed |= result.is_err();
+            }
+            return result;
         }
+        self.continued = None;
         let words_end = toks.last().map_or(head.end, |t| t.end);
         let text: String = chars[head.start..words_end].iter().collect();
         self.instruction(name, head.start, rest, text)
@@ -939,10 +1019,22 @@ impl Assembler {
         let col = p.col();
         match name {
             ".text" | ".data" | ".rodata" | ".bss" => {
-                if !p.at_end() {
-                    return err(col, format!("{name} no admite argumentos"));
+                if p.at_end() {
+                    self.switch(Sec::from_name(name));
+                    return Ok(());
                 }
+                let base = match name {
+                    ".text" => TEXT_BASE,
+                    ".data" => DATA_BASE,
+                    _ => return err(col, format!("{name} no admite argumentos")),
+                };
+                let e = p.expr(0)?;
+                if !p.at_end() {
+                    return err(p.col(), "sobra texto después de la dirección");
+                }
+                let addr = self.constant(&e, col, 0, u32::MAX as i64)?;
                 self.switch(Sec::from_name(name));
+                self.advance_to(base, addr as u32, col)?;
             }
             ".section" => match p.peek() {
                 Some(Tok::Ident(s)) => self.switch(Sec::from_name(s)),
@@ -1007,10 +1099,10 @@ impl Assembler {
                     if name != ".ascii" {
                         buf.push(0);
                     }
+                    p.eat(",");
                     if p.at_end() {
                         break;
                     }
-                    p.expect(",")?;
                 }
             }
             ".space" | ".zero" | ".skip" => {
@@ -1029,7 +1121,11 @@ impl Assembler {
                 buf.resize(buf.len() + n as usize, fill);
             }
             ".align" | ".p2align" | ".balign" => {
-                self.bind_labels();
+                // Como en RARS, una etiqueta justo antes de .align en los datos apunta al dato
+                // ya alineado. En el código se sigue a GNU as.
+                if name != ".align" || self.sec == Sec::Text {
+                    self.bind_labels();
+                }
                 let e = p.expr(0)?;
                 let to = if name == ".balign" {
                     let n = self.constant(&e, col, 1, 65536)?;
@@ -1043,8 +1139,10 @@ impl Assembler {
                 // Valor de relleno y salto máximo: se aceptan y se ignoran.
                 p.pos = rest.len();
                 self.align(to, head.start)?;
+                self.bind_labels();
             }
-            ".equ" | ".set" | ".eqv" => {
+            ".eqv" => return self.eqv(rest, col),
+            ".equ" | ".set" => {
                 let Some(Tok::Ident(sym)) = p.peek() else {
                     return err(
                         col,
@@ -1109,6 +1207,85 @@ impl Assembler {
     fn switch(&mut self, sec: Sec) {
         self.bind_labels();
         self.sec = sec;
+    }
+
+    /// `.eqv NOMBRE[,] texto`. Si el texto es una expresión se guarda su valor, como `.equ`; si
+    /// no (un registro, `4(sp)`, una cadena, una instrucción), se sustituye tal cual.
+    fn eqv(&mut self, rest: &[Token], col: usize) -> ColResult<()> {
+        let [first, value @ ..] = rest else {
+            return err(col, ".eqv necesita un nombre: .eqv NOMBRE, valor");
+        };
+        let Tok::Ident(name) = &first.tok else {
+            return err(col, ".eqv necesita un nombre: .eqv NOMBRE, valor");
+        };
+        let value = match value {
+            [comma, tail @ ..] if comma.tok == Tok::Punct(",") => tail,
+            _ => value,
+        };
+        let Some(head) = value.first() else {
+            return err(first.end, format!("falta el valor de «{name}»"));
+        };
+        let mnemonic = matches!(&head.tok, Tok::Ident(s) if is_mnemonic(&s.to_ascii_lowercase()));
+        let mut p = Parser::new(value, &self.locals);
+        if let (Ok(expr), true, false) = (p.expr(0), p.at_end(), mnemonic) {
+            return self.define_equ(name, col, expr);
+        }
+        if parse_register(name).is_some() || name == "." {
+            return err(col, format!("«{name}» no puede usarse como símbolo"));
+        }
+        self.claim_name(name, col)?;
+        self.eqvs.insert(name.clone(), value.to_vec());
+        Ok(())
+    }
+
+    /// Sustituye los nombres definidos con `.eqv`. Su texto ya se expandió al definirlos.
+    fn expand_eqvs(&mut self, toks: Vec<Token>) -> ColResult<Vec<Token>> {
+        let known = |t: &Token| matches!(&t.tok, Tok::Ident(s) if self.eqvs.contains_key(s));
+        if self.eqvs.is_empty() || !toks.iter().any(known) {
+            return Ok(toks);
+        }
+        let mut out = Vec::with_capacity(toks.len());
+        for t in toks {
+            match &t.tok {
+                Tok::Ident(s) if self.eqvs.contains_key(s) => {
+                    let text = &self.eqvs[s];
+                    self.expanded += text.iter().map(|e| e.tok.weight()).sum::<usize>();
+                    if self.expanded > MAX_EXPANSION {
+                        return err(t.start, "las sustituciones de .eqv ocupan demasiado");
+                    }
+                    // Los errores señalan el lugar donde se usa el nombre.
+                    out.extend(text.iter().map(|e| Token {
+                        tok: e.tok.clone(),
+                        start: t.start,
+                        end: t.end,
+                    }));
+                }
+                _ => out.push(t),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rellena la sección actual hasta la dirección `addr` (`.data 0x10010000`).
+    fn advance_to(&mut self, base: u32, addr: u32, col: usize) -> ColResult<()> {
+        let here = base + self.bufs.get(self.sec).len() as u32;
+        let is_text = self.sec == Sec::Text;
+        let max = base + if is_text { TEXT_MAX } else { DATA_MAX };
+        if !(here..max).contains(&addr) || (is_text && addr % 4 != 0) {
+            return err(
+                col,
+                format!("la dirección debe estar entre 0x{here:08x} y 0x{max:08x}"),
+            );
+        }
+        let pad = (addr - here) as usize;
+        self.reserve(pad as u64, col)?;
+        if is_text {
+            let nops = NOP.to_le_bytes().repeat(pad / 4);
+            self.bufs.text.extend_from_slice(&nops);
+        } else {
+            self.emit_zeros(pad);
+        }
+        Ok(())
     }
 
     fn define_equ(&mut self, name: &str, col: usize, expr: Expr) -> ColResult<()> {
@@ -1194,7 +1371,13 @@ impl Assembler {
                 Ok(Value { v, sec: None }) => load_immediate(0, v as u32).len() as u32,
                 _ => 2,
             },
-            ("la" | "call" | "tail", _) => 2,
+            ("la" | "call" | "tail" | "sext.b" | "sext.h" | "zext.h", _) => 2,
+            // sw rs, constante
+            (_, [_, (Operand::Expr(_), _)])
+                if Op::from_mnemonic(name).is_some_and(|o| o.is_store()) =>
+            {
+                1
+            }
             // lw rd, símbolo  /  sw rs, símbolo, rt
             (_, [_, (Operand::Expr(_), _), ..])
                 if Op::from_mnemonic(name).is_some_and(|o| o.is_load() || o.is_store()) =>
@@ -1251,10 +1434,49 @@ impl Assembler {
         .eval(&d.expr)
     }
 
-    fn finish(mut self) -> Result<Program, Vec<AsmError>> {
-        if self.errors.is_empty() {
-            self.resolve_deferred();
+    /// Con errores en la primera pasada no hay segunda, pero los símbolos que no existen se
+    /// pueden señalar ya, para corregirlo todo de una vez.
+    fn report_undefined(&mut self) {
+        // Con el máximo de errores no se ha llegado a leer el fuente entero.
+        if self.definitions_failed || self.errors.len() >= MAX_ERRORS {
+            return;
         }
+        let mut found = Vec::new();
+        for s in &self.stmts {
+            let exprs: Vec<&Expr> = match &s.kind {
+                StmtKind::Data { items, .. } => items.iter().map(|(e, ..)| e).collect(),
+                StmtKind::Instr { name, .. } if name.starts_with("csr") || name == "fence" => {
+                    continue
+                }
+                StmtKind::Instr { ops, .. } => ops
+                    .iter()
+                    .filter_map(|(o, _)| match o {
+                        Operand::Expr(e) | Operand::Mem(e, _) => Some(e),
+                        Operand::Reg(_) => None,
+                    })
+                    .collect(),
+            };
+            for e in exprs {
+                e.for_each_symbol(&mut |name, col| {
+                    if !self.symbols.contains_key(name) && !self.defined_at.contains_key(name) {
+                        found.push((s.line, col, undefined(name)));
+                    }
+                });
+            }
+        }
+        for (line, col, msg) in found.into_iter().take(MAX_ERRORS) {
+            self.error(line, col, msg);
+        }
+        self.errors.sort_by_key(|e| (e.line, e.column));
+        self.errors.truncate(MAX_ERRORS);
+    }
+
+    fn finish(mut self) -> Result<Program, Vec<AsmError>> {
+        if !self.errors.is_empty() {
+            self.report_undefined();
+            return Err(self.errors);
+        }
+        self.resolve_deferred();
         if !self.errors.is_empty() {
             return Err(self.errors);
         }
@@ -1306,7 +1528,7 @@ impl Assembler {
             .filter(|(n, _)| !n.contains(' '))
             .filter_map(|(n, v)| {
                 let base = bases.get(&v.sec?)?;
-                Some((n.clone(), base + v.v as u32))
+                Some((n.clone(), base.wrapping_add(v.v as u32)))
             })
             .collect();
         Ok(self.build(symbols, &stmts, rodata, bss))
@@ -1454,6 +1676,10 @@ const PSEUDO: &[&str] = &[
     "rdinstret",
     "rdinstreth",
     "zext.b",
+    "sext.b",
+    "sext.h",
+    "zext.h",
+    "b",
     "sgt",
     "sgtu",
     "unimp",
@@ -1574,15 +1800,19 @@ impl Expander<'_> {
         }
     }
 
+    /// Inmediato de 12 bits. Admite negativos escritos en 32 bits, como `0xFFFFFFF0`.
+    fn signed12(&self, v: Value, col: usize, hint: &str) -> ColResult<i32> {
+        let negative = (0xFFFF_F800..=0xFFFF_FFFF).contains(&v.v) && v.sec.is_none();
+        let v = Value {
+            v: v.v - if negative { 1 << 32 } else { 0 },
+            sec: v.sec,
+        };
+        self.range(v, col, -2048, 2047, hint)
+    }
+
     fn imm12(&self, k: usize) -> ColResult<i32> {
         let (v, col) = self.value(k)?;
-        self.range(
-            v,
-            col,
-            -2048,
-            2047,
-            "; usa «li» para cargarlo en un registro",
-        )
+        self.signed12(v, col, "; usa «li» para cargarlo en un registro")
     }
 
     fn uimm(&self, k: usize, hi: i64) -> ColResult<i32> {
@@ -1595,7 +1825,7 @@ impl Expander<'_> {
         match &self.ops[k] {
             (Operand::Mem(e, base), col) => {
                 let v = self.ctx.eval(e).map_err(|e| at(e, *col))?;
-                let imm = self.range(v, *col, -2048, 2047, "")?;
+                let imm = self.signed12(v, *col, "")?;
                 Ok((imm, *base))
             }
             (_, col) => err(
@@ -1696,6 +1926,9 @@ impl Expander<'_> {
                     let (imm, base) = self.mem(1)?;
                     one(Instr::new(op, self.reg(0)?, base, 0, imm))
                 }
+                (2, [_, (Operand::Expr(_), _)]) => {
+                    one(Instr::new(op, 1, self.reg(0)?, 0, self.imm12(1)?))
+                }
                 (2, _) => one(Instr::new(op, self.reg(0)?, self.reg(1)?, 0, 0)),
                 _ => {
                     self.arity("rd, rs1, imm")?;
@@ -1721,6 +1954,13 @@ impl Expander<'_> {
                 one(Instr::new(op, rd, base, 0, imm))
             }
             Format::S => {
+                if is_symbol(1) && n == 2 {
+                    let (v, _) = self.value(1)?;
+                    if v.sec.is_none() {
+                        // Dirección absoluta (RARS): `sw t0, -4`.
+                        return one(Instr::new(op, 0, 0, self.reg(0)?, self.imm12(1)?));
+                    }
+                }
                 if is_symbol(1) {
                     self.arity("rs2, símbolo, rtemporal")?;
                     let (src, tmp) = (self.reg(0)?, self.reg(2)?);
@@ -1805,6 +2045,15 @@ impl Expander<'_> {
             self.arity("rd, rs")?;
             one(f(self.reg(0)?, self.reg(1)?))
         };
+        // Extensión desde 8 o 16 bits con dos desplazamientos
+        let extend = |right: Op, shamt: i32| {
+            self.arity("rd, rs")?;
+            let (d, s) = (self.reg(0)?, self.reg(1)?);
+            Ok(vec![
+                Instr::new(Op::Slli, d, s, 0, shamt),
+                Instr::new(right, d, d, 0, shamt),
+            ])
+        };
         // rs, destino → salto contra x0 (`swap` pone el registro en rs2)
         let zero_branch = |op: Op, swap: bool| {
             self.arity("rs, destino")?;
@@ -1874,9 +2123,15 @@ impl Expander<'_> {
             "ble" => swapped(Op::Bge),
             "bgtu" => swapped(Op::Bltu),
             "bleu" => swapped(Op::Bgeu),
-            "j" => {
+            "sext.b" => extend(Op::Srai, 24),
+            "sext.h" => extend(Op::Srai, 16),
+            "zext.h" => extend(Op::Srli, 16),
+            "j" | "b" => {
                 self.arity("destino")?;
                 one(Instr::new(Op::Jal, 0, 0, 0, self.offset(0, 21)?))
+            }
+            "jr" if self.ops.len() == 2 => {
+                one(Instr::new(Op::Jalr, 0, self.reg(0)?, 0, self.imm12(1)?))
             }
             "jr" => {
                 self.arity("rs")?;

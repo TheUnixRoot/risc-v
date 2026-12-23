@@ -3,13 +3,14 @@
 use crate::cache::MemorySystem;
 use crate::config::SimConfig;
 use crate::ecall::{self, Console, Heap, Outcome};
-use crate::isa::{Instr, Op};
+use crate::isa::{Instr, Op, MSCRATCH};
 use crate::memory::{MemFault, SegmentKind};
+use crate::mmode::{self, MachineCsrs};
 use crate::program::Program;
 use serde::Serialize;
 use std::fmt;
 
-/// Excepción que detiene la simulación.
+/// Excepción. Detiene la simulación salvo que el programa haya instalado un manejador (`mtvec`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Trap {
@@ -28,6 +29,8 @@ pub enum Trap {
     UnknownEcall {
         code: u32,
     },
+    /// `ECALL` con un manejador instalado: lo atiende el programa.
+    MachineEcall,
     /// Se alcanzó el final de `.text`. No es un error: termina el programa.
     EndOfText,
 }
@@ -47,6 +50,7 @@ impl fmt::Display for Trap {
             }
             Trap::Memory(m) => m.fmt(f),
             Trap::UnknownEcall { code } => write!(f, "ecall no soportado: a7={code}"),
+            Trap::MachineEcall => write!(f, "ecall en modo máquina"),
             Trap::EndOfText => write!(f, "fin del código"),
         }
     }
@@ -87,6 +91,7 @@ pub struct Arch {
     pub console: Console,
     pub heap: Heap,
     pub mscratch: u32,
+    pub csrs: MachineCsrs,
     pub cycle: u64,
     pub instret: u64,
     pub halt: Option<Halt>,
@@ -122,6 +127,7 @@ impl Arch {
                 end: heap_end,
             },
             mscratch: 0,
+            csrs: MachineCsrs::default(),
             cycle: 0,
             instret: 0,
             halt: None,
@@ -150,15 +156,36 @@ impl Arch {
         self.sys.fetch(pc, self.cycle).map_err(Trap::Memory)
     }
 
-    /// Detiene la simulación por una excepción en `pc`.
-    pub fn take_trap(&mut self, pc: u32, trap: Trap) {
-        self.halt = Some(match trap {
-            Trap::EndOfText => Halt::EndOfText,
-            trap => Halt::Trap { pc, trap },
+    /// Atiende una excepción de la instrucción `raw` situada en `pc`. Devuelve la dirección del
+    /// manejador o, si no lo hay, detiene la simulación.
+    pub fn take_trap(&mut self, pc: u32, raw: u32, trap: Trap) -> Option<u32> {
+        let handler = self.csrs.mtvec;
+        self.halt = Some(match mmode::cause(&trap, raw) {
+            // Si falla la primera instrucción del manejador volvería a fallar para siempre.
+            Some((cause, tval)) if handler != 0 && handler != pc => {
+                return Some(self.csrs.enter(pc, cause, tval));
+            }
+            None => Halt::EndOfText,
+            Some(_) => Halt::Trap { pc, trap },
         });
+        None
     }
 
-    /// Ejecuta `ECALL`, `EBREAK` o una instrucción CSR en el punto de retirada.
+    /// Acepta una interrupción pendiente antes de ejecutar `next_pc`. Devuelve la dirección del
+    /// manejador.
+    pub fn take_interrupt(&mut self, next_pc: u32) -> Option<u32> {
+        let cause = self.csrs.interrupt(self.sys.soc.pending_interrupts())?;
+        Some(self.csrs.enter(next_pc, cause, 0))
+    }
+
+    /// `WFI` espera mientras no haya pendiente ninguna interrupción de las habilitadas en `mie`,
+    /// aunque `mstatus.MIE` valga 0. Sin ninguna habilitada nada podría despertarla: no espera.
+    pub fn must_wait(&self) -> bool {
+        self.csrs.mie != 0 && self.csrs.mie & self.sys.soc.pending_interrupts() == 0
+    }
+
+    /// Ejecuta `ECALL`, `EBREAK` o una instrucción CSR en el punto de retirada. `MRET` y la
+    /// espera de `WFI` alteran el flujo y las trata cada motor.
     /// Devuelve el valor destinado a `rd` (o a `a0` en `ECALL`), si lo hay.
     ///
     /// `elapsed` son los ciclos completados antes del actual: lo que lee `cycle`.
@@ -173,6 +200,8 @@ impl Arch {
                 self.ebreak = true;
                 Ok(None)
             }
+            Op::Mret | Op::Wfi => Ok(None),
+            Op::Ecall if self.csrs.mtvec != 0 => Err(Trap::MachineEcall),
             Op::Ecall => {
                 match ecall::handle(&self.regs, &self.sys, &mut self.console, &mut self.heap)? {
                     Outcome::Continue(v) => Ok(v),
@@ -193,6 +222,7 @@ impl Arch {
         if writes && i.csr >> 10 == 0b11 {
             return Err(illegal);
         }
+        let pending = self.sys.soc.pending_interrupts();
         let old = match i.csr {
             0xC00 => elapsed as u32,
             0xC80 => (elapsed >> 32) as u32,
@@ -200,15 +230,19 @@ impl Arch {
             0xC81 => (self.sys.soc.mtime() >> 32) as u32,
             0xC02 => self.instret as u32,
             0xC82 => (self.instret >> 32) as u32,
-            0x340 => self.mscratch,
-            _ => return Err(illegal),
+            MSCRATCH => self.mscratch,
+            csr => self.csrs.read(csr, pending).ok_or(illegal)?,
         };
         if writes {
-            self.mscratch = match i.op {
+            let new = match i.op {
                 Op::Csrrw | Op::Csrrwi => operand,
                 Op::Csrrs | Op::Csrrsi => old | operand,
                 _ => old & !operand,
             };
+            match i.csr {
+                MSCRATCH => self.mscratch = new,
+                csr => self.csrs.write(csr, new),
+            }
         }
         Ok(old)
     }

@@ -1,7 +1,7 @@
 //! Ejecutor monociclo: modo de ejecución y oráculo de referencia del pipeline.
 
 use crate::config::SimConfig;
-use crate::isa::{decode, execute, extend_load, Instr};
+use crate::isa::{decode, execute, extend_load, Instr, Op};
 use crate::machine::{Arch, Trap};
 use crate::program::Program;
 use serde::Serialize;
@@ -22,6 +22,10 @@ pub struct SingleCycle {
     /// Ciclos perdidos por fallos de L1I y de L1D.
     pub icache_stalls: u64,
     pub dcache_stalls: u64,
+    /// Ciclos de espera en `WFI`.
+    pub idle_cycles: u64,
+    /// `pc` está en una `WFI` ya buscada que espera una interrupción.
+    waiting: bool,
 }
 
 impl SingleCycle {
@@ -32,10 +36,15 @@ impl SingleCycle {
             last: None,
             icache_stalls: 0,
             dcache_stalls: 0,
+            idle_cycles: 0,
+            waiting: false,
         }
     }
 
-    /// Ejecuta una instrucción completa. No hace nada si el programa ha terminado.
+    /// Ejecuta una instrucción completa, o un ciclo de espera de `WFI`. No hace nada si el
+    /// programa ha terminado.
+    ///
+    /// Las interrupciones se aceptan al acabar una instrucción: `pc` pasa a ser el manejador.
     pub fn tick(&mut self) {
         if self.arch.halt.is_some() {
             return;
@@ -49,17 +58,27 @@ impl SingleCycle {
         let mut raw = 0;
         let (icache, dcache) = (self.icache_stalls, self.dcache_stalls);
         match self.run_one(pc, elapsed, &mut raw) {
-            Ok(next) => {
+            Ok(Some(next)) => {
                 self.arch.instret += 1;
                 if self.arch.halt.is_none() {
                     self.pc = next;
                 }
             }
-            Err(trap) => self.arch.take_trap(pc, trap),
+            Ok(None) => self.idle_cycles += 1,
+            Err(trap) => {
+                if let Some(handler) = self.arch.take_trap(pc, raw, trap) {
+                    self.pc = handler;
+                }
+            }
         }
         let stall = self.icache_stalls - icache + self.dcache_stalls - dcache;
         self.arch.cycle += stall;
         self.arch.sys.soc.now = self.arch.cycle;
+        if self.arch.halt.is_none() && !self.waiting {
+            if let Some(handler) = self.arch.take_interrupt(self.pc) {
+                self.pc = handler;
+            }
+        }
         self.last = Some(Executed {
             pc,
             raw,
@@ -67,12 +86,27 @@ impl SingleCycle {
         });
     }
 
-    fn run_one(&mut self, pc: u32, elapsed: u64, raw: &mut u32) -> Result<u32, Trap> {
+    /// Devuelve la dirección de la siguiente instrucción, o `None` si `WFI` sigue esperando.
+    fn run_one(&mut self, pc: u32, elapsed: u64, raw: &mut u32) -> Result<Option<u32>, Trap> {
+        if self.waiting {
+            // Ya se buscó en el primer ciclo de espera.
+            *raw = self.last.map_or(0, |l| l.raw);
+            self.waiting = self.arch.must_wait();
+            return Ok((!self.waiting).then_some(pc.wrapping_add(4)));
+        }
         let arch = &mut self.arch;
         let (word, fetch_stall) = arch.fetch(pc)?;
         *raw = word;
         self.icache_stalls += fetch_stall as u64;
         let i: Instr = decode(word).ok_or(Trap::IllegalInstruction { raw: word })?;
+        match i.op {
+            Op::Wfi if arch.must_wait() => {
+                self.waiting = true;
+                return Ok(None);
+            }
+            Op::Mret => return Ok(Some(arch.csrs.leave())),
+            _ => {}
+        }
         let (a, b) = (arch.regs[i.rs1 as usize], arch.regs[i.rs2 as usize]);
         let out = execute(&i, pc, a, b);
         if out.taken && out.next_pc % 4 != 0 {
@@ -103,6 +137,6 @@ impl SingleCycle {
         if let (Some(rd), Some(v)) = (i.dest(), value) {
             arch.write_reg(rd, v);
         }
-        Ok(out.next_pc)
+        Ok(Some(out.next_pc))
     }
 }

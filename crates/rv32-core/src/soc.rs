@@ -202,9 +202,9 @@ impl Soc {
         self.now.wrapping_add(self.time_offset)
     }
 
-    /// Interrupciones pendientes (`mip`) tras `cycles` ciclos completados.
-    pub fn pending_interrupts(&self, cycles: u64) -> u32 {
-        let timer = cycles.wrapping_add(self.time_offset) >= self.mtimecmp;
+    /// Interrupciones pendientes: lo que lee `mip`.
+    pub fn pending_interrupts(&self) -> u32 {
+        let timer = self.mtime() >= self.mtimecmp;
         let external = !self.rx.is_empty() || !self.keys.is_empty();
         (timer as u32 * MIP_TIMER) | (external as u32 * MIP_EXTERNAL)
     }
@@ -366,7 +366,7 @@ impl Soc {
             clint: ClintView {
                 mtime: format!("0x{:016x}", self.mtime()),
                 mtimecmp: format!("0x{:016x}", self.mtimecmp),
-                timer_pending: self.pending_interrupts(self.now) & MIP_TIMER != 0,
+                timer_pending: self.pending_interrupts() & MIP_TIMER != 0,
             },
         }
     }

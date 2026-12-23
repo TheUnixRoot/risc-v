@@ -11,6 +11,7 @@ pub mod isa;
 pub mod machine;
 pub mod memory;
 pub mod metrics;
+pub mod mmode;
 pub mod pipeline;
 pub mod predictor;
 pub mod program;

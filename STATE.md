@@ -14,7 +14,7 @@
 
 ### Ronda 2 · v2.0 «SoC Edition»
 - [x] H8 · Bus MMIO y periféricos (`soc.rs`): CLINT, framebuffer 64×64, entrada, UART, GPIO, PRNG
-- [ ] H9 · Modo máquina: CSR, `mret`, `wfi`, excepciones e interrupciones precisas en los dos motores
+- [x] H9 · Modo máquina: CSR, `mret`, `wfi`, excepciones e interrupciones precisas en los dos motores
 - [ ] H10 · Caché L2 unificada, AMAT y coherencia L1D→L2→RAM
 - [ ] H11 · Ráfagas (`/api/run-burst`), framebuffer compacto y endpoints `/api/soc/*`
 - [ ] H12 · Pestaña «SoC & Pantalla 64×64», L2 en la interfaz y ejemplos 07–10
@@ -42,3 +42,5 @@
 - **Interrupciones** en la frontera de WB: la instrucción de WB se retira, `mepc` es la siguiente y se vacía lo más joven. Si MEM tiene un acceso a medias (fallo de caché), se espera a que termine.
 - **`mtvec == 0`** significa «sin manejador»: las excepciones detienen el programa y `ecall` es el de RARS, como en la v1. `ebreak` siempre es del depurador.
 - **Entradas externas e historial**: cada entrada (botón, UART, interruptor) crea un punto de control, porque la re-ejecución solo es determinista entre entradas.
+- **`WFI`** retiene WB hasta que `mie & mip != 0`; con `mie = 0` no espera, porque nada podría despertarla. Los ciclos van a la causa `idle` de la pila de CPI y los vaciados por traps y `mret`, a `trap`.
+- **Prueba de precisión** (`golden_interrupts_are_precise`): interrumpe el pipeline al azar, repite en monociclo las mismas interrupciones en la misma posición del programa y compara todo bit a bit.

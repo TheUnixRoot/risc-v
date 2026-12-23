@@ -233,7 +233,7 @@ fn golden_with_random_hardware() {
 
 /// Programa aleatorio: bucle con pocas variables (muchos riesgos), saltos hacia delante,
 /// accesos a una zona pequeña de memoria (muchos conflictos de caché) y ecalls.
-fn random_program(r: &mut Rng) -> Program {
+fn random_program(r: &mut Rng) -> Vec<u32> {
     const VARS: [u8; 6] = [5, 6, 7, 28, 29, 10];
     const ALU_R: [Op; 18] = [
         Op::Add,
@@ -329,18 +329,198 @@ fn random_program(r: &mut Rng) -> Program {
     code.push(i(Op::Addi, 9, 9, 0, -1));
     let back = (top as i32 - code.len() as i32) * 4;
     code.push(i(Op::Bne, 0, 9, 0, back));
-    let words: Vec<u32> = code.iter().map(Instr::encode).collect();
-    Program::from_words(TEXT_BASE, &words)
+    code.iter().map(Instr::encode).collect()
 }
 
 #[test]
 fn golden_random_programs() {
     let mut r = Rng(0x0BAD_5EED);
     for n in 0..400 {
-        let p = random_program(&mut r);
+        let p = Program::from_words(TEXT_BASE, &random_program(&mut r));
         let mut configs = required_configs();
         configs.extend((0..6).map(|_| ("aleatoria", random_config(&mut r))));
         assert_same(&format!("aleatorio {n}"), &p, &configs);
+    }
+}
+
+/// Instala un manejador que atiende teclas y ecalls sin tocar los registros del programa, y
+/// anota en `s6` dónde llegó cada trap: un `mepc` impreciso cambia el resultado.
+const INTERRUPTIBLE: &str = "
+        la   s2, manejador
+        csrw mtvec, s2
+        li   s2, 0x880
+        csrw mie, s2
+        csrsi mstatus, 8
+        j    programa
+manejador:
+        csrr s2, mcause
+        csrr s7, mepc
+        slli s3, s6, 5
+        sub  s6, s3, s6
+        add  s6, s6, s7
+        add  s6, s6, s2
+        bltz s2, tecla
+        addi s7, s7, 4
+        csrw mepc, s7
+        mret
+tecla:  li   s3, 0x40010000
+        lw   s4, 4(s3)
+        add  s5, s5, s4
+        mret
+programa:";
+
+/// Interrumpe el pipeline en ciclos al azar y repite en monociclo las mismas interrupciones en la
+/// misma posición del programa: el estado final debe coincidir bit a bit.
+#[test]
+fn golden_interrupts_are_precise() {
+    let mut r = Rng(0x1BAD_B002);
+    let prologue: Vec<u32> = asm(INTERRUPTIBLE).listing.iter().map(|l| l.raw).collect();
+    let mut total = 0;
+    for n in 0..250 {
+        let mut words = prologue.clone();
+        words.extend(random_program(&mut r));
+        let p = Program::from_words(TEXT_BASE, &words);
+        let mut cfg = random_config(&mut r);
+        cfg.mode = Mode::Pipeline;
+
+        // `(instrucciones retiradas al aceptarla, tecla)`.
+        let mut taken = Vec::new();
+        let mut s = Simulator::new(p.clone(), cfg.clone()).unwrap();
+        let mut traps = 0;
+        // Con 1 habría siempre una pendiente al volver y el programa no avanzaría.
+        let gap = 4 + r.below(120);
+        while s.halt().is_none() {
+            assert!(s.arch().cycle < LIMIT);
+            if r.below(gap) == 0 && s.arch().sys.soc.pending_interrupts() == 0 {
+                let key = 1 + r.below(255) as u8;
+                s.with_soc(|soc| soc.push_key(key));
+                taken.push((u64::MAX, key));
+            }
+            s.step(1);
+            let c = &s.arch().csrs;
+            if c.traps_taken > traps {
+                traps = c.traps_taken;
+                if c.mcause >> 31 == 1 {
+                    taken.last_mut().unwrap().0 = s.arch().instret;
+                }
+            }
+        }
+        let m = s.metrics();
+        let killed = !matches!(s.halt(), Some(Halt::Exit { .. })) as u64;
+        assert_eq!(
+            m.cycles,
+            m.instructions_retired + m.cpi_stack.total() + killed,
+            "{m:?}"
+        );
+
+        let single = SimConfig {
+            mode: Mode::Single,
+            ..Default::default()
+        };
+        let mut o = Simulator::new(p, single).unwrap();
+        let mut pending = taken.iter().peekable();
+        while o.halt().is_none() {
+            if let Some((_, key)) = pending.next_if(|(at, _)| *at == o.arch().instret + 1) {
+                o.with_soc(|soc| soc.push_key(*key));
+            }
+            o.step(1);
+        }
+        s.flush_caches();
+        let (a, b) = (s.arch(), o.arch());
+        let ctx = format!("{n}: {cfg:?} {taken:?}");
+        assert_eq!(a.halt, b.halt, "{ctx}");
+        assert_eq!((a.instret, traps), (b.instret, b.csrs.traps_taken), "{ctx}");
+        assert_eq!(a.regs, b.regs, "{ctx}");
+        assert_eq!(a.mscratch, b.mscratch, "{ctx}");
+        assert!(
+            a.sys.ram.nonzero_pages() == b.sys.ram.nonzero_pages(),
+            "{ctx}"
+        );
+        total += taken.iter().filter(|t| t.0 != u64::MAX).count();
+    }
+    assert!(total > 3000, "solo {total} interrupciones");
+}
+
+/// Temporizador CLINT y escrituras MMIO: aunque cada motor recibe las interrupciones en momentos
+/// distintos, el programa termina en el mismo estado.
+#[test]
+fn golden_timer_and_mmio() {
+    let p = asm("
+        .eqv FB, 0x40000000
+        la   t0, manejador
+        csrw mtvec, t0
+        li   s0, 0x02004000       # mtimecmp
+        li   s1, 0x0200BFF8       # mtime
+        li   s2, 0x40030000       # GPIO
+        li   s3, FB
+        lw   t0, 0(s1)
+        addi t0, t0, 200
+        sw   t0, 0(s0)
+        sw   zero, 4(s0)
+        li   t0, 0x80
+        csrw mie, t0
+        csrsi mstatus, 8
+        li   s5, 0                # suma del programa principal
+        li   s6, 3000
+b:      add  s5, s5, s6
+        sw   s5, 1024(s3)         # escritura MMIO interrumpible
+        addi s6, s6, -1
+        bnez s6, b
+espera: csrci mstatus, 8          # sin carrera entre la comprobación y wfi
+        li   t0, 12
+        bge  s4, t0, ya
+        wfi
+        csrsi mstatus, 8
+        j    espera
+ya:
+        li   t0, 0
+        j    fin
+manejador:
+        csrw mscratch, t0
+        addi sp, sp, -4
+        sw   t1, 0(sp)
+        addi s4, s4, 1
+        li   t0, 12
+        bgt  s4, t0, basta        # cuenta y dibuja solo las 12 primeras
+        sw   s4, 0(s2)            # LEDs
+        slli t0, s4, 2
+        add  t0, t0, s3
+        sw   s4, 0(t0)            # un píxel por interrupción
+        lw   t0, 0(s1)
+        addi t0, t0, 700
+        sw   t0, 0(s0)
+        j    sal
+basta:  addi s4, s4, -1
+        li   t0, -1
+        sw   t0, 4(s0)
+sal:    lw   t1, 0(sp)
+        addi sp, sp, 4
+        csrr t0, mscratch
+        mret
+fin:    sw   zero, -4(sp)
+        csrw mscratch, zero
+    ");
+    let mut configs = required_configs();
+    let mut r = Rng(77);
+    configs.extend((0..20).map(|_| ("aleatoria", random_config(&mut r))));
+    let mut reference: Option<Simulator> = None;
+    for (label, cfg) in configs {
+        let mut s = Simulator::new(p.clone(), cfg.clone()).unwrap();
+        assert_eq!(s.run(LIMIT), StopReason::Halted, "{label}");
+        s.flush_caches();
+        assert!(s.metrics().traps_taken >= 12);
+        assert_eq!(s.arch().sys.soc.leds(), 12);
+        let Some(r) = &reference else {
+            reference = Some(s);
+            continue;
+        };
+        let (a, b) = (s.arch(), r.arch());
+        let ctx = format!("{label}: {cfg:?}");
+        assert_eq!((a.halt, a.regs), (b.halt, b.regs), "{ctx}");
+        let (d, e) = (&a.sys.soc, &b.sys.soc);
+        assert_eq!(d.live_pixels(), e.live_pixels(), "{ctx}");
+        assert_eq!((d.leds(), d.seven_seg()), (e.leds(), e.seven_seg()));
+        assert!(a.sys.ram.nonzero_pages() == b.sys.ram.nonzero_pages());
     }
 }
 

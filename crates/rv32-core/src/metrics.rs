@@ -16,6 +16,10 @@ pub enum BubbleCause {
     CacheI,
     /// Fallo de L1D.
     CacheD,
+    /// Vaciado al entrar en un manejador de excepción o interrupción, o al volver con `MRET`.
+    Trap,
+    /// Espera de una interrupción en `WFI`.
+    Idle,
 }
 
 /// Ciclos perdidos según la causa de la burbuja que llega a WB.
@@ -30,6 +34,8 @@ pub struct CpiStack {
     pub control: u64,
     pub cache_i: u64,
     pub cache_d: u64,
+    pub trap: u64,
+    pub idle: u64,
 }
 
 impl CpiStack {
@@ -40,10 +46,18 @@ impl CpiStack {
             BubbleCause::Control => &mut self.control,
             BubbleCause::CacheI => &mut self.cache_i,
             BubbleCause::CacheD => &mut self.cache_d,
+            BubbleCause::Trap => &mut self.trap,
+            BubbleCause::Idle => &mut self.idle,
         } += 1;
     }
     pub fn total(&self) -> u64 {
-        self.startup + self.data + self.control + self.cache_i + self.cache_d
+        self.startup
+            + self.data
+            + self.control
+            + self.cache_i
+            + self.cache_d
+            + self.trap
+            + self.idle
     }
 }
 
@@ -75,6 +89,8 @@ pub struct Metrics {
     /// Operandos obtenidos por adelantamiento.
     pub forwarding_events: u64,
     pub cpi_stack: CpiStack,
+    /// Excepciones e interrupciones atendidas por el manejador del programa.
+    pub traps_taken: u64,
 }
 
 impl Metrics {

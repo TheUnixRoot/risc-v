@@ -6,6 +6,7 @@ use crate::disasm::{disassemble_at, SymbolMap};
 use crate::machine::{Arch, Halt, RegWrite};
 use crate::memory::Segment;
 use crate::metrics::Metrics;
+use crate::mmode::MachineView;
 use crate::pipeline::{Pipeline, PipelineView};
 use crate::program::Program;
 use crate::single_cycle::SingleCycle;
@@ -215,6 +216,10 @@ impl Simulator {
                     }
                 }
                 Engine::Pipeline(m) => {
+                    if m.trap_redirect() {
+                        // Lo que estaba en vuelo se ha anulado sin llegar a ejecutarse.
+                        self.pending.clear();
+                    }
                     if let Some(hit) = m.issued().filter(|(_, pc)| self.breakpoints.contains(pc)) {
                         self.pending.push_back(hit);
                     }
@@ -259,6 +264,7 @@ impl Simulator {
                 instructions_retired: m.arch.instret,
                 icache_stalls: m.icache_stalls,
                 dcache_stalls: m.dcache_stalls,
+                traps_taken: m.arch.csrs.traps_taken,
                 ..Default::default()
             }
             .finish(),
@@ -305,7 +311,13 @@ impl Simulator {
             },
             recent_writes: arch.sys.recent_writes().copied().collect(),
             breakpoints: self.breakpoints.iter().copied().collect(),
-            soc: arch.sys.soc.view(),
+            soc: SocState {
+                devices: arch.sys.soc.view(),
+                m_csrs: arch
+                    .csrs
+                    .view(arch.mscratch, arch.sys.soc.pending_interrupts()),
+                traps_taken: arch.csrs.traps_taken,
+            },
         }
     }
 
@@ -335,6 +347,14 @@ pub struct ConsoleView {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct SocState {
+    #[serde(flatten)]
+    pub devices: SocView,
+    pub m_csrs: MachineView,
+    pub traps_taken: u64,
+}
+
 /// Instantánea serializable de la máquina.
 #[derive(Clone, Debug, Serialize)]
 pub struct StateView {
@@ -358,6 +378,6 @@ pub struct StateView {
     pub console: ConsoleView,
     pub recent_writes: Vec<WriteRecord>,
     pub breakpoints: Vec<u32>,
-    /// Periféricos.
-    pub soc: SocView,
+    /// Periféricos y modo máquina.
+    pub soc: SocState,
 }

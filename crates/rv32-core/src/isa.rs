@@ -20,7 +20,7 @@ pub enum Format {
     Csr,
     /// CSR con inmediato de 5 bits sin signo.
     CsrImm,
-    /// `ECALL` / `EBREAK`.
+    /// Sin operandos: `ECALL`, `EBREAK`, `MRET` y `WFI`.
     Sys,
     Fence,
 }
@@ -96,6 +96,8 @@ ops! {
     Fence  "fence"  Fence 0x0F 0 0;
     Ecall  "ecall"  Sys   0x73 0 0;
     Ebreak "ebreak" Sys   0x73 0 0;
+    Mret   "mret"   Sys   0x73 0 0;
+    Wfi    "wfi"    Sys   0x73 0 0;
     Mul    "mul"    R     0x33 0 0x01;
     Mulh   "mulh"   R     0x33 1 0x01;
     Mulhsu "mulhsu" R     0x33 2 0x01;
@@ -129,9 +131,18 @@ impl Op {
     pub fn is_csr(self) -> bool {
         matches!(self.format(), Format::Csr | Format::CsrImm)
     }
-    /// Instrucciones que se resuelven en WB (ECALL, EBREAK y CSR).
+    /// Instrucciones que se resuelven en WB (ECALL, EBREAK, MRET, WFI y CSR).
     pub fn is_system(self) -> bool {
-        matches!(self, Op::Ecall | Op::Ebreak) || self.is_csr()
+        self.format() == Format::Sys || self.is_csr()
+    }
+    /// `funct12` de las instrucciones de formato `Sys`.
+    fn funct12(self) -> u32 {
+        match self {
+            Op::Ebreak => 0x001,
+            Op::Mret => 0x302,
+            Op::Wfi => 0x105,
+            _ => 0,
+        }
     }
     /// Bytes que mueve un acceso a memoria (0 si no accede).
     pub fn access_width(self) -> u32 {
@@ -233,7 +244,7 @@ impl Instr {
             }
             Format::Csr => opc | rd | f3 | rs1 | ((self.csr as u32) << 20),
             Format::CsrImm => opc | rd | f3 | ((imm & 31) << 15) | ((self.csr as u32) << 20),
-            Format::Sys => opc | (((self.op == Op::Ebreak) as u32) << 20),
+            Format::Sys => opc | (self.op.funct12() << 20),
             // `imm` lleva los campos fm/pred/succ.
             Format::Fence => opc | (imm << 20),
         }
@@ -344,6 +355,8 @@ pub fn decode(raw: u32) -> Option<Instr> {
             match f3 {
                 0 if raw == 0x0000_0073 => Instr::new(Op::Ecall, 0, 0, 0, 0),
                 0 if raw == 0x0010_0073 => Instr::new(Op::Ebreak, 0, 0, 0, 0),
+                0 if raw == 0x3020_0073 => Instr::new(Op::Mret, 0, 0, 0, 0),
+                0 if raw == 0x1050_0073 => Instr::new(Op::Wfi, 0, 0, 0, 0),
                 1 => Instr::csr(Op::Csrrw, rd, csr, rs1, 0),
                 2 => Instr::csr(Op::Csrrs, rd, csr, rs1, 0),
                 3 => Instr::csr(Op::Csrrc, rd, csr, rs1, 0),
@@ -473,15 +486,31 @@ pub fn parse_register(name: &str) -> Option<u8> {
     digits.parse::<u8>().ok().filter(|n| *n < 32)
 }
 
+pub const MSTATUS: u16 = 0x300;
+pub const MIE: u16 = 0x304;
+pub const MTVEC: u16 = 0x305;
+pub const MSCRATCH: u16 = 0x340;
+pub const MEPC: u16 = 0x341;
+pub const MCAUSE: u16 = 0x342;
+pub const MTVAL: u16 = 0x343;
+pub const MIP: u16 = 0x344;
+
 /// CSR con nombre que conoce el simulador.
-pub const CSR_NAMES: [(&str, u16); 7] = [
+pub const CSR_NAMES: [(&str, u16); 14] = [
     ("cycle", 0xC00),
     ("time", 0xC01),
     ("instret", 0xC02),
     ("cycleh", 0xC80),
     ("timeh", 0xC81),
     ("instreth", 0xC82),
-    ("mscratch", 0x340),
+    ("mstatus", MSTATUS),
+    ("mie", MIE),
+    ("mtvec", MTVEC),
+    ("mscratch", MSCRATCH),
+    ("mepc", MEPC),
+    ("mcause", MCAUSE),
+    ("mtval", MTVAL),
+    ("mip", MIP),
 ];
 
 pub fn csr_name(addr: u16) -> Option<&'static str> {
@@ -539,7 +568,9 @@ mod tests {
             0x0000_1067, // jalr funct3=1
             0x0000_100F, // fence.i (Zifencei no implementada)
             0x0020_0073, // uret
-            0x3020_0073, // mret
+            0x1020_0073, // sret
+            0x3020_00F3, // mret con rd != 0
+            0x1050_8073, // wfi con rs1 != 0
             0x0000_0173, // ecall con rd != 0
             0x0000_4073, // system funct3=4
         ] {

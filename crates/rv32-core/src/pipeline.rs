@@ -4,15 +4,19 @@
 //! ciclo anterior, así que cada una ve exactamente lo que vería el hardware:
 //!
 //! - El banco de registros se escribe en la primera mitad del ciclo y se lee en la segunda.
-//! - Las excepciones viajan con su instrucción y se toman en WB; `ECALL` y las CSR también se
-//!   ejecutan en WB. Son precisas y lo especulativo nunca tiene efectos arquitectónicos.
+//! - Las excepciones viajan con su instrucción y se toman en WB; `ECALL`, `MRET`, `WFI` y las
+//!   CSR también se ejecutan en WB. Son precisas y lo especulativo nunca tiene efectos
+//!   arquitectónicos.
+//! - Las interrupciones se aceptan entre la instrucción que se retira en WB y la siguiente. WB se
+//!   evalúa antes que MEM, así que lo anulado aún no ha tocado memoria ni periféricos; si MEM
+//!   tiene un acceso a medias, la interrupción espera a que termine.
 //! - Los saltos se resuelven en EX: un fallo de predicción anula IF e ID (2 ciclos).
 //! - Un fallo de L1D congela IF-MEM; uno de L1I solo retiene IF.
 //! - Una dirección inválida se detecta al buscarla, pero solo importa si llega a WB.
 
 use crate::config::{PredictorKind, SimConfig};
 use crate::disasm::{disassemble_at, SymbolMap};
-use crate::isa::{decode, execute, extend_load, Instr};
+use crate::isa::{decode, execute, extend_load, Instr, Op};
 use crate::machine::{Arch, Trap};
 use crate::memory::AccessKind;
 use crate::metrics::{BubbleCause, Metrics};
@@ -71,6 +75,8 @@ struct ExMem {
     /// En los saltos condicionales, si la predicción falló.
     mispredicted: Option<bool>,
     trap: Option<Trap>,
+    /// Dirección de la siguiente instrucción en orden de programa.
+    next_pc: u32,
     /// Acceso a memoria en curso: `(ciclos restantes, dato)`.
     pending: Option<(u32, u32)>,
 }
@@ -81,8 +87,20 @@ struct MemWb {
     instr: Option<Instr>,
     /// Valor para `rd`, u operando de la CSR.
     value: u32,
+    next_pc: u32,
     mispredicted: Option<bool>,
     trap: Option<Trap>,
+}
+
+/// Desenlace de WB.
+enum Retired {
+    /// Sigue el flujo normal, con el valor disponible para adelantar.
+    Next(WbForward),
+    /// Hay que vaciar el pipeline y continuar en esta dirección.
+    Redirect(u32),
+    /// `WFI` espera una interrupción.
+    Waiting,
+    Halted,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +143,9 @@ pub enum CellState {
     StallCache,
     #[serde(rename = "FLUSH")]
     Flush,
+    /// Detenida porque `WFI` espera una interrupción.
+    #[serde(rename = "WAIT")]
+    Wait,
 }
 
 impl From<Stage> for CellState {
@@ -173,7 +194,7 @@ pub struct DataStall {
 /// Cambio de rumbo de la búsqueda.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Redirect {
-    /// Etapa que lo ordena: ID (predicción) o EX (resolución).
+    /// Etapa que lo ordena: ID (predicción), EX (resolución) o WB (trap o `MRET`).
     pub stage: Stage,
     pub pc: u32,
     pub target: u32,
@@ -263,6 +284,8 @@ pub struct Pipeline {
     rows: VecDeque<Row>,
     /// Instrucción que ha pasado de ID a EX en el último tick: `(id, pc)`.
     issued: Option<(u64, u32)>,
+    /// Siguiente instrucción en orden de programa tras la última retirada.
+    commit_pc: u32,
 }
 
 /// Valor disponible para adelantar desde WB.
@@ -285,6 +308,7 @@ impl Pipeline {
             trace: Trace::empty(),
             rows: VecDeque::new(),
             issued: None,
+            commit_pc: program.entry,
         }
     }
 
@@ -296,6 +320,11 @@ impl Pipeline {
     /// Instrucción emitida a EX en el último tick. Ya no es especulativa respecto a saltos.
     pub fn issued(&self) -> Option<(u64, u32)> {
         self.issued
+    }
+
+    /// En el último tick se vació el pipeline por un trap, una interrupción o `MRET`.
+    pub fn trap_redirect(&self) -> bool {
+        self.trace.redirect.is_some_and(|r| r.stage == Stage::WB)
     }
 
     /// ¿Puede una instrucción anterior a `id` detener el programa antes de que esta se ejecute?
@@ -329,6 +358,7 @@ impl Pipeline {
         let mut m = self.metrics;
         m.cycles = self.arch.cycle;
         m.instructions_retired = self.arch.instret;
+        m.traps_taken = self.arch.csrs.traps_taken;
         m.finish()
     }
 
@@ -344,18 +374,29 @@ impl Pipeline {
         self.issued = None;
         self.trace = Trace::empty();
 
-        let wb_forward = self.write_back();
-        if self.arch.halt.is_some() {
-            self.trace_killed();
-        } else if let Some(done) = self.memory() {
-            // El orden importa: EX lee EX/MEM antes de que se sobrescriba.
-            let (ex_out, redirect) = self.execute(wb_forward);
-            self.mem_wb = done;
-            self.ex_mem = ex_out;
-            self.advance_fetch();
-            self.decode_and_fetch(redirect);
-        } else {
-            self.freeze(wb_forward);
+        let from_pc = self.commit_pc;
+        match self.write_back() {
+            Retired::Halted => {
+                self.trace_held(CellState::Flush);
+            }
+            Retired::Waiting => {
+                self.trace_held(CellState::Wait);
+            }
+            Retired::Redirect(target) => self.flush(from_pc, target),
+            Retired::Next(wb_forward) => match self.interrupt() {
+                Some(target) => self.flush(self.commit_pc, target),
+                None => match self.memory() {
+                    Some(done) => {
+                        // El orden importa: EX lee EX/MEM antes de que se sobrescriba.
+                        let (ex_out, redirect) = self.execute(wb_forward);
+                        self.mem_wb = done;
+                        self.ex_mem = ex_out;
+                        self.advance_fetch();
+                        self.decode_and_fetch(redirect);
+                    }
+                    None => self.freeze(wb_forward),
+                },
+            },
         }
         self.record_gantt();
         self.arch.sys.soc.now = self.arch.cycle;
@@ -363,15 +404,21 @@ impl Pipeline {
 
     // --- WB ---------------------------------------------------------------
 
-    fn write_back(&mut self) -> WbForward {
+    fn write_back(&mut self) -> Retired {
         let w = match self.mem_wb {
             Slot::Bubble(cause) => {
                 self.metrics.cpi_stack.add(cause);
                 self.trace.bubble(Stage::WB, cause);
-                return None;
+                return Retired::Next(None);
             }
             Slot::Valid(w) => w,
         };
+        let op = w.instr.filter(|_| w.trap.is_none()).map(|i| i.op);
+        if op == Some(Op::Wfi) && self.arch.must_wait() {
+            self.metrics.cpi_stack.add(BubbleCause::Idle);
+            self.trace.set(Stage::WB, w.tag, CellState::Wait);
+            return Retired::Waiting;
+        }
         self.trace.set(Stage::WB, w.tag, CellState::WB);
         let elapsed = self.arch.cycle - 1;
         let result = match (w.trap, w.instr) {
@@ -382,22 +429,68 @@ impl Pipeline {
         let value = match result {
             Ok(v) => v,
             Err(trap) => {
-                self.arch.take_trap(w.tag.pc, trap);
-                return None;
+                let raw = w.tag.raw.unwrap_or(0);
+                return match self.arch.take_trap(w.tag.pc, raw, trap) {
+                    Some(handler) => {
+                        self.metrics.cpi_stack.add(BubbleCause::Trap);
+                        Retired::Redirect(handler)
+                    }
+                    None => Retired::Halted,
+                };
             }
         };
         self.arch.instret += 1;
+        if self.arch.halt.is_some() {
+            return Retired::Halted;
+        }
+        if op == Some(Op::Mret) {
+            return Retired::Redirect(self.arch.csrs.leave());
+        }
+        self.commit_pc = w.next_pc;
         // Al retirarse y no en EX: un salto anulado por una excepción anterior no cuenta.
         if let Some(missed) = w.mispredicted {
             self.metrics.branch_total += 1;
             self.metrics.branch_mispredictions += missed as u64;
         }
-        let rd = w.instr.and_then(|i| i.dest())?;
-        if let Some(v) = value {
-            self.arch.write_reg(rd, v);
-            self.trace.wb = Some(WbDetail { reg: rd, value: v });
+        Retired::Next(w.instr.and_then(|i| i.dest()).map(|rd| {
+            if let Some(v) = value {
+                self.arch.write_reg(rd, v);
+                self.trace.wb = Some(WbDetail { reg: rd, value: v });
+            }
+            (rd, self.arch.regs[rd as usize], w.tag.pc)
+        }))
+    }
+
+    /// Acepta una interrupción antes de la instrucción `commit_pc`, si MEM no ha empezado ya un
+    /// acceso que no se puede deshacer.
+    fn interrupt(&mut self) -> Option<u32> {
+        match &self.ex_mem {
+            Slot::Valid(ExMem {
+                pending: Some(_), ..
+            }) => None,
+            _ => self.arch.take_interrupt(self.commit_pc),
         }
-        Some((rd, self.arch.regs[rd as usize], w.tag.pc))
+    }
+
+    /// Anula todo lo que hay detrás de WB y continúa en `target`, donde aún puede entrar una
+    /// interrupción (por ejemplo, la que esperaba a que `MRET` las habilitase).
+    fn flush(&mut self, from_pc: u32, target: u32) {
+        let target = self.arch.take_interrupt(target).unwrap_or(target);
+        self.commit_pc = target;
+        // IF ya estaba buscando en este ciclo, como cuando redirige EX.
+        self.advance_fetch();
+        self.metrics.flushes += self.trace_held(CellState::Flush);
+        self.trace.redirect = Some(Redirect {
+            stage: Stage::WB,
+            pc: from_pc,
+            target,
+        });
+        self.mem_wb = Slot::Bubble(BubbleCause::Trap);
+        self.ex_mem = Slot::Bubble(BubbleCause::Trap);
+        self.id_ex = Slot::Bubble(BubbleCause::Trap);
+        self.if_id = Slot::Bubble(BubbleCause::Trap);
+        self.fetch = Fetch::Idle;
+        self.pc = target;
     }
 
     // --- MEM --------------------------------------------------------------
@@ -416,6 +509,7 @@ impl Pipeline {
             tag: m.tag,
             instr: m.instr,
             value: m.result,
+            next_pc: m.next_pc,
             mispredicted: m.mispredicted,
             trap: m.trap,
         };
@@ -517,6 +611,7 @@ impl Pipeline {
             taken: false,
             mispredicted: None,
             trap: e.trap,
+            next_pc: 0,
             pending: None,
         };
         let Some(i) = e.instr.filter(|_| e.trap.is_none()) else {
@@ -530,6 +625,7 @@ impl Pipeline {
         out.result = r.result;
         out.store_value = b;
         out.taken = r.taken;
+        out.next_pc = r.next_pc;
         let uses_imm = !matches!(i.op.format(), crate::isa::Format::R | crate::isa::Format::B);
         self.trace.ex = Some(ExDetail {
             a,
@@ -794,26 +890,32 @@ impl Pipeline {
 
     // --- Traza --------------------------------------------------------------
 
-    /// El programa ha terminado en WB: lo que quedaba detrás se descarta.
-    fn trace_killed(&mut self) {
-        let mut kill = |stage, tag: Option<Tag>| match tag {
-            Some(t) => self.trace.set(stage, t, CellState::Flush),
-            None => self.trace.bubble(stage, BubbleCause::Control),
+    /// WB ha impedido que avancen las etapas anteriores: anota en ellas `state` (anuladas o a la
+    /// espera). Devuelve cuántas instrucciones hay.
+    fn trace_held(&mut self, state: CellState) -> u64 {
+        let mut held = 0;
+        let mut mark = |stage, tag: Result<Tag, BubbleCause>| match tag {
+            Ok(t) => {
+                held += 1;
+                self.trace.set(stage, t, state);
+            }
+            Err(cause) => self.trace.bubble(stage, cause),
         };
-        fn tag_of<T>(s: &Slot<T>, get: impl Fn(&T) -> Tag) -> Option<Tag> {
+        fn tag_of<T>(s: &Slot<T>, get: impl Fn(&T) -> Tag) -> Result<Tag, BubbleCause> {
             match s {
-                Slot::Valid(x) => Some(get(x)),
-                Slot::Bubble(_) => None,
+                Slot::Valid(x) => Ok(get(x)),
+                Slot::Bubble(cause) => Err(*cause),
             }
         }
-        kill(Stage::MEM, tag_of(&self.ex_mem, |s| s.tag));
-        kill(Stage::EX, tag_of(&self.id_ex, |s| s.tag));
-        kill(Stage::ID, tag_of(&self.if_id, |s| s.tag));
+        mark(Stage::MEM, tag_of(&self.ex_mem, |s| s.tag));
+        mark(Stage::EX, tag_of(&self.id_ex, |s| s.tag));
+        mark(Stage::ID, tag_of(&self.if_id, |s| s.tag));
         let fetching = match self.fetch {
-            Fetch::Waiting { tag, .. } | Fetch::Ready { tag, .. } => Some(tag),
-            Fetch::Idle | Fetch::Stopped => None,
+            Fetch::Waiting { tag, .. } | Fetch::Ready { tag, .. } => Ok(tag),
+            Fetch::Idle | Fetch::Stopped => Err(BubbleCause::Control),
         };
-        kill(Stage::IF, fetching);
+        mark(Stage::IF, fetching);
+        held
     }
 
     fn record_gantt(&mut self) {

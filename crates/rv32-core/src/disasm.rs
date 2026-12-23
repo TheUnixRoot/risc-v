@@ -86,6 +86,9 @@ mod tests {
             (0x0FF0_000F, "fence iorw, iorw"),
             (0x0000_0073, "ecall"),
             (0x0010_0073, "ebreak"),
+            (0x3020_0073, "mret"),
+            (0x1050_0073, "wfi"),
+            (0x3000_1073, "csrrw zero, mstatus, zero"),
             (0x0000_0000, ".word 0x00000000"),
         ];
         for (raw, text) in cases {

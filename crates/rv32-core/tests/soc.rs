@@ -145,13 +145,16 @@ fn bus_errors() {
 #[test]
 fn clint_timer() {
     let mut s = bus();
-    assert_eq!(s.soc.pending_interrupts(u64::MAX - 1), 0);
+    s.soc.now = u64::MAX - 1;
+    assert_eq!(s.soc.pending_interrupts(), 0);
     s.soc.now = 0x1_0000_0005;
     assert_eq!((lw(&mut s, MTIME), lw(&mut s, MTIME + 4)), (5, 1));
     sw(&mut s, MTIMECMP + 4, 1);
     sw(&mut s, MTIMECMP, 10);
-    assert_eq!(s.soc.pending_interrupts(0x1_0000_0009), 0);
-    assert_eq!(s.soc.pending_interrupts(0x1_0000_000A), MIP_TIMER);
+    s.soc.now = 0x1_0000_0009;
+    assert_eq!(s.soc.pending_interrupts(), 0);
+    s.soc.now += 1;
+    assert_eq!(s.soc.pending_interrupts(), MIP_TIMER);
     // Escribir mtime lo desplaza y sigue contando desde ahí.
     sw(&mut s, MTIME + 4, 0);
     sw(&mut s, MTIME, 100);
@@ -165,14 +168,14 @@ fn uart_fifo() {
     let mut s = bus();
     assert_eq!((lw(&mut s, UART_STATUS), lw(&mut s, UART_RX)), (1, 0));
     assert_eq!(s.soc.uart_receive(b"ab"), 2);
-    assert_eq!(s.soc.pending_interrupts(0), MIP_EXTERNAL);
+    assert_eq!(s.soc.pending_interrupts(), MIP_EXTERNAL);
     assert_eq!(lw(&mut s, UART_STATUS), 3);
     // Inspeccionar no consume.
     assert_eq!(s.peek(UART_RX, 4), b'a' as u32);
     assert_eq!(lw(&mut s, UART_RX), b'a' as u32);
     assert_eq!(s.load(UART_RX, 1, 0).unwrap().0, b'b' as u32);
     assert_eq!((lw(&mut s, UART_RX), lw(&mut s, UART_STATUS)), (0, 1));
-    assert_eq!(s.soc.pending_interrupts(0), 0);
+    assert_eq!(s.soc.pending_interrupts(), 0);
     for b in "¡Hola!".bytes() {
         s.store(UART_TX, 1, b as u32, 0).unwrap();
     }
@@ -339,7 +342,7 @@ fn reset_restores_devices_but_not_physical_switches() {
     s.run(100);
     assert_eq!(s.arch().sys.soc.leds(), 7);
     s.reset();
-    let v = s.view().soc;
+    let v = s.view().soc.devices;
     assert_eq!((v.leds, v.seven_seg, v.keys_pending), (0, 0, 0));
     assert_eq!(v.switches, 0x81);
 }

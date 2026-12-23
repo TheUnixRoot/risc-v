@@ -2,7 +2,10 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rv32_core::assembler::assemble;
-use rv32_core::config::{CacheConfig, Mode, PredictorKind, Replacement, SimConfig, WritePolicy};
+use rv32_core::cache::CacheStats;
+use rv32_core::config::{
+    CacheConfig, L2Config, Mode, PredictorKind, Replacement, SimConfig, WritePolicy,
+};
 use rv32_core::isa::ABI_NAMES;
 use rv32_core::machine::Halt;
 use rv32_core::metrics::Metrics;
@@ -102,6 +105,9 @@ pub struct RunArgs {
     /// L1 de datos, con el mismo formato
     #[arg(long, value_name = "SPEC", default_value = "off", value_parser = parse_cache)]
     pub cache_l1d: CacheConfig,
+    /// L2 unificada: on, off o lista `sets=64,ways=4,line=32,repl=lru,policy=wb,hit=4,ram=30`
+    #[arg(long, value_name = "SPEC", default_value = "off", value_parser = parse_l2)]
+    pub cache_l2: L2Config,
     /// Permite accesos a memoria no alineados
     #[arg(long)]
     pub allow_misaligned: bool,
@@ -115,44 +121,18 @@ pub struct RunArgs {
 
 /// Interpreta la especificación de una caché.
 pub fn parse_cache(spec: &str) -> Result<CacheConfig, String> {
-    let mut c = CacheConfig::default();
-    match spec {
-        "off" => return Ok(c),
-        "on" => {
-            c.enabled = true;
-            return Ok(c);
-        }
-        _ => c.enabled = true,
-    }
-    for part in spec.split(',') {
-        let (key, value) = part
-            .split_once('=')
-            .ok_or_else(|| format!("«{part}» no tiene la forma clave=valor"))?;
-        let number = || {
-            value
-                .parse::<u32>()
-                .map_err(|_| format!("{key}: «{value}» no es un número"))
-        };
+    let mut c = CacheConfig {
+        enabled: spec != "off",
+        ..Default::default()
+    };
+    for (key, value) in cache_options(spec)? {
         match key {
-            "sets" => c.num_sets = number()?,
-            "ways" => c.ways = number()?,
-            "line" => c.line_size_bytes = number()?,
-            "penalty" => c.miss_penalty_cycles = number()?,
-            "repl" => {
-                c.replacement = match value {
-                    "lru" => Replacement::Lru,
-                    "fifo" => Replacement::Fifo,
-                    "random" => Replacement::Random,
-                    _ => return Err("repl debe ser lru, fifo o random".into()),
-                }
-            }
-            "policy" => {
-                c.write_policy = match value {
-                    "wb" => WritePolicy::WriteBack,
-                    "wt" => WritePolicy::WriteThrough,
-                    _ => return Err("policy debe ser wb o wt".into()),
-                }
-            }
+            "sets" => c.num_sets = number(key, value)?,
+            "ways" => c.ways = number(key, value)?,
+            "line" => c.line_size_bytes = number(key, value)?,
+            "penalty" => c.miss_penalty_cycles = number(key, value)?,
+            "repl" => c.replacement = replacement(value)?,
+            "policy" => c.write_policy = write_policy(value)?,
             "alloc" => {
                 c.write_allocate = match value {
                     "on" => true,
@@ -171,6 +151,68 @@ pub fn parse_cache(spec: &str) -> Result<CacheConfig, String> {
     Ok(c)
 }
 
+/// Interpreta la especificación de L2.
+pub fn parse_l2(spec: &str) -> Result<L2Config, String> {
+    let mut c = L2Config {
+        enabled: spec != "off",
+        ..Default::default()
+    };
+    for (key, value) in cache_options(spec)? {
+        match key {
+            "sets" => c.num_sets = number(key, value)?,
+            "ways" => c.ways = number(key, value)?,
+            "line" => c.line_size_bytes = number(key, value)?,
+            "hit" => c.hit_penalty_cycles = number(key, value)?,
+            "ram" => c.ram_miss_penalty_cycles = number(key, value)?,
+            "repl" => c.replacement = replacement(value)?,
+            "policy" => c.write_policy = write_policy(value)?,
+            _ => {
+                return Err(format!(
+                    "clave desconocida «{key}» (sets, ways, line, repl, policy, hit, ram)"
+                ))
+            }
+        }
+    }
+    c.validate()?;
+    Ok(c)
+}
+
+/// Pares `clave=valor`; ninguno para `on` y `off`.
+fn cache_options(spec: &str) -> Result<Vec<(&str, &str)>, String> {
+    if matches!(spec, "on" | "off") {
+        return Ok(Vec::new());
+    }
+    spec.split(',')
+        .map(|part| {
+            part.split_once('=')
+                .ok_or_else(|| format!("«{part}» no tiene la forma clave=valor"))
+        })
+        .collect()
+}
+
+fn number(key: &str, value: &str) -> Result<u32, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{key}: «{value}» no es un número"))
+}
+
+fn replacement(value: &str) -> Result<Replacement, String> {
+    match value {
+        "lru" => Ok(Replacement::Lru),
+        "fifo" => Ok(Replacement::Fifo),
+        "random" => Ok(Replacement::Random),
+        _ => Err("repl debe ser lru, fifo o random".into()),
+    }
+}
+
+fn write_policy(value: &str) -> Result<WritePolicy, String> {
+    match value {
+        "wb" => Ok(WritePolicy::WriteBack),
+        "wt" => Ok(WritePolicy::WriteThrough),
+        _ => Err("policy debe ser wb o wt".into()),
+    }
+}
+
 impl RunArgs {
     fn config(&self) -> SimConfig {
         SimConfig {
@@ -187,6 +229,7 @@ impl RunArgs {
             },
             l1i: self.cache_l1i.clone(),
             l1d: self.cache_l1d.clone(),
+            l2: self.cache_l2.clone(),
             allow_misaligned: self.allow_misaligned,
         }
     }
@@ -263,9 +306,7 @@ fn report_json(sim: &Simulator, stop: StopReason, elapsed: Duration) -> serde_js
         .zip(arch.regs)
         .map(|(n, v)| ((*n).to_owned(), v.into()))
         .collect();
-    let cache = |c: Option<&rv32_core::cache::Cache>| {
-        c.map(|c| json!({ "stats": c.stats(), "hit_rate": c.stats().hit_rate() }))
-    };
+    let cache = |s: Option<&CacheStats>| s.map(|s| json!({ "stats": s, "hit_rate": s.hit_rate() }));
     json!({
         "stop": stop,
         "message": stop_message(sim, stop),
@@ -274,8 +315,11 @@ fn report_json(sim: &Simulator, stop: StopReason, elapsed: Duration) -> serde_js
         "metrics": sim.metrics(),
         "registers": named,
         "console": arch.console.text(),
-        "l1i": cache(arch.sys.l1i()),
-        "l1d": cache(arch.sys.l1d()),
+        "l1i": cache(arch.sys.l1i().map(|c| c.stats())),
+        "l1d": cache(arch.sys.l1d().map(|c| c.stats())),
+        "l2": arch.sys.l2().map(|c| c.summary()),
+        "amat": arch.sys.amat(),
+        "soc": sim.soc_state(),
         "host_time_ms": elapsed.as_secs_f64() * 1000.0,
     })
 }
@@ -316,9 +360,12 @@ fn print_report(
             )?;
         }
     }
-    for (name, c) in [("L1I", arch.sys.l1i()), ("L1D", arch.sys.l1d())] {
-        if let Some(rate) = c.and_then(|c| c.stats().hit_rate()) {
-            let accesses = c.map_or(0, |c| c.stats().accesses);
+    for (name, stats) in [
+        ("L1I", arch.sys.l1i().map(|c| c.stats())),
+        ("L1D", arch.sys.l1d().map(|c| c.stats())),
+        ("L2", arch.sys.l2().map(|c| c.stats())),
+    ] {
+        if let Some((accesses, rate)) = stats.and_then(|s| Some((s.accesses, s.hit_rate()?))) {
             writeln!(
                 out,
                 "   {name}: {accesses} accesos, {:.1} % de aciertos",

@@ -8,7 +8,9 @@
 mod common;
 
 use common::asm;
-use rv32_core::config::{CacheConfig, Mode, PredictorKind, Replacement, SimConfig, WritePolicy};
+use rv32_core::config::{
+    CacheConfig, L2Config, Mode, PredictorKind, Replacement, SimConfig, WritePolicy,
+};
 use rv32_core::examples;
 use rv32_core::isa::{Instr, Op};
 use rv32_core::machine::Halt;
@@ -67,6 +69,46 @@ fn required_configs() -> Vec<(&'static str, SimConfig)> {
     ]
 }
 
+/// L2 pequeña, para que también desaloje, bajo L1 con cada política.
+fn l2_configs() -> Vec<(&'static str, SimConfig)> {
+    use WritePolicy::*;
+    let l2 = |write_policy, line_size_bytes| L2Config {
+        enabled: true,
+        num_sets: 4,
+        ways: 2,
+        line_size_bytes,
+        write_policy,
+        ..Default::default()
+    };
+    let with = |l2, l1| SimConfig { l2, ..cached(l1) };
+    vec![
+        ("L1 wb + L2 wb", with(l2(WriteBack, 32), WriteBack)),
+        ("L1 wt + L2 wb", with(l2(WriteBack, 32), WriteThrough)),
+        ("L1 wb + L2 wt", with(l2(WriteThrough, 32), WriteBack)),
+        ("línea de L2 menor", with(l2(WriteBack, 8), WriteBack)),
+        (
+            "solo L2",
+            SimConfig {
+                l2: l2(WriteBack, 16),
+                ..pipeline(true, PredictorKind::AlwaysNotTaken)
+            },
+        ),
+    ]
+}
+
+fn random_l2(r: &mut Rng) -> L2Config {
+    L2Config {
+        enabled: r.below(3) > 0,
+        num_sets: r.pick(&[1, 2, 4, 32]),
+        ways: r.pick(&[1, 2, 3, 8]),
+        line_size_bytes: r.pick(&[4, 16, 32, 128]),
+        replacement: r.pick(&[Replacement::Lru, Replacement::Fifo, Replacement::Random]),
+        write_policy: r.pick(&[WritePolicy::WriteThrough, WritePolicy::WriteBack]),
+        hit_penalty_cycles: r.pick(&[0, 1, 4]),
+        ram_miss_penalty_cycles: r.pick(&[0, 1, 17]),
+    }
+}
+
 struct Rng(u32);
 impl Rng {
     fn below(&mut self, n: u32) -> u32 {
@@ -105,6 +147,7 @@ fn random_config(r: &mut Rng) -> SimConfig {
         branch_predictor: r.pick(&[AlwaysNotTaken, OneBit, TwoBitSaturating, BtbTwoBit]),
         l1i: random_cache(r),
         l1d: random_cache(r),
+        l2: random_l2(r),
         allow_misaligned: false,
     }
 }
@@ -203,8 +246,9 @@ fn hazard_battery() -> Vec<(&'static str, &'static str)> {
 
 #[test]
 fn golden_examples_and_hazard_battery() {
-    let configs = required_configs();
+    let mut configs = required_configs();
     assert_eq!(configs.len(), 6);
+    configs.extend(l2_configs());
     for e in examples::all() {
         assert_same(e.id, &asm(e.source), &configs);
     }
@@ -338,6 +382,7 @@ fn golden_random_programs() {
     for n in 0..400 {
         let p = Program::from_words(TEXT_BASE, &random_program(&mut r));
         let mut configs = required_configs();
+        configs.extend(l2_configs());
         configs.extend((0..6).map(|_| ("aleatoria", random_config(&mut r))));
         assert_same(&format!("aleatorio {n}"), &p, &configs);
     }
@@ -387,11 +432,11 @@ fn golden_interrupts_are_precise() {
         let mut taken = Vec::new();
         let mut s = Simulator::new(p.clone(), cfg.clone()).unwrap();
         let mut traps = 0;
-        // Con 1 habría siempre una pendiente al volver y el programa no avanzaría.
-        let gap = 4 + r.below(120);
+        let gap = 1 + r.below(120);
         while s.halt().is_none() {
             assert!(s.arch().cycle < LIMIT);
-            if r.below(gap) == 0 && s.arch().sys.soc.pending_interrupts() == 0 {
+            // Con tope: si siempre hubiera una pendiente al volver, el programa no avanzaría.
+            if taken.len() < 60 && r.below(gap) == 0 && s.arch().sys.soc.pending_interrupts() == 0 {
                 let key = 1 + r.below(255) as u8;
                 s.with_soc(|soc| soc.push_key(key));
                 taken.push((u64::MAX, key));
@@ -501,6 +546,7 @@ fin:    sw   zero, -4(sp)
         csrw mscratch, zero
     ");
     let mut configs = required_configs();
+    configs.extend(l2_configs());
     let mut r = Rng(77);
     configs.extend((0..20).map(|_| ("aleatoria", random_config(&mut r))));
     let mut reference: Option<Simulator> = None;

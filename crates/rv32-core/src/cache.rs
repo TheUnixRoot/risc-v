@@ -1,4 +1,4 @@
-//! Cachés L1 con datos reales y sistema de memoria que las conecta con la RAM.
+//! Cachés L1 y L2 con datos reales y sistema de memoria que las conecta con la RAM.
 //!
 //! Las líneas almacenan bytes de verdad: con *write-back* la RAM queda obsoleta hasta el
 //! desalojo o el `flush`, igual que en hardware, y un error de coherencia se manifiesta como
@@ -7,8 +7,12 @@
 //! Modelo temporal: un acierto no añade ciclos; cada línea transferida (relleno o desalojo
 //! de línea sucia) añade `miss_penalty_cycles`. Las escrituras de una palabra a RAM
 //! (*write-through* o fallo sin *write-allocate*) van a un búfer de escritura ideal: 0 ciclos.
+//!
+//! Con L2, cada línea que L1 transfiere consulta L2 (`hit_penalty_cycles`), y solo si falla se
+//! paga `ram_miss_penalty_cycles` por cada línea movida entre L2 y RAM. La penalización propia
+//! de L1 deja de usarse. L2 no es inclusiva: una línea puede estar en L1 y no en L2.
 
-use crate::config::{CacheConfig, Replacement, WritePolicy};
+use crate::config::{CacheConfig, L2Config, Replacement, WritePolicy};
 use crate::memory::{AccessKind, MemFault, Memory};
 use crate::soc::Soc;
 use serde::Serialize;
@@ -86,6 +90,157 @@ pub struct CacheView {
 enum Chunk<'a> {
     Read(&'a mut [u8]),
     Write(&'a [u8]),
+}
+
+/// Lo que hay detrás de una caché: L2 y RAM, o solo RAM.
+///
+/// Las transferencias devuelven su coste si lo decide L2; sin ella lo decide quien llama.
+struct Next<'a> {
+    ram: &'a mut Memory,
+    l2: Option<&'a mut L2>,
+    cycle: u64,
+}
+
+impl Next<'_> {
+    fn read(&mut self, addr: u32, out: &mut [u8], kind: AccessKind) -> Option<u32> {
+        let Some(l2) = &mut self.l2 else {
+            self.ram.read_bytes(addr, out);
+            return None;
+        };
+        let (mut at, mut rest, mut cost) = (addr, out, 0);
+        while !rest.is_empty() {
+            let n = line_split(&l2.cache, at, rest.len() as u32);
+            let (head, tail) = rest.split_at_mut(n);
+            cost += l2.access(self.ram, at, kind, self.cycle, Chunk::Read(head));
+            (at, rest) = (at.wrapping_add(n as u32), tail);
+        }
+        Some(cost)
+    }
+
+    fn write(&mut self, addr: u32, data: &[u8]) -> Option<u32> {
+        let Some(l2) = &mut self.l2 else {
+            self.ram.write_bytes(addr, data);
+            return None;
+        };
+        let (mut at, mut rest, mut cost) = (addr, data, 0);
+        while !rest.is_empty() {
+            let n = line_split(&l2.cache, at, rest.len() as u32);
+            let (head, tail) = rest.split_at(n);
+            cost += l2.access(
+                self.ram,
+                at,
+                AccessKind::Store,
+                self.cycle,
+                Chunk::Write(head),
+            );
+            (at, rest) = (at.wrapping_add(n as u32), tail);
+        }
+        Some(cost)
+    }
+}
+
+/// Segundo nivel unificado.
+#[derive(Clone)]
+pub struct L2 {
+    cfg: L2Config,
+    cache: Cache,
+}
+
+impl L2 {
+    fn access(
+        &mut self,
+        ram: &mut Memory,
+        addr: u32,
+        kind: AccessKind,
+        cycle: u64,
+        chunk: Chunk,
+    ) -> u32 {
+        let mut next = Next {
+            ram,
+            l2: None,
+            cycle,
+        };
+        let cost =
+            self.cfg.hit_penalty_cycles + self.cache.access(&mut next, addr, kind, cycle, chunk);
+        if let Some(last) = &mut self.cache.last {
+            last.stall_cycles = cost;
+        }
+        cost
+    }
+
+    pub fn stats(&self) -> &CacheStats {
+        &self.cache.stats
+    }
+    pub fn last_access(&self) -> Option<&CacheAccess> {
+        self.cache.last.as_ref()
+    }
+
+    /// Coste medio de una consulta a L2 con la tasa de fallos medida hasta ahora.
+    pub fn amat(&self) -> Option<f64> {
+        let miss = 1.0 - self.stats().hit_rate()?;
+        Some(self.cfg.hit_penalty_cycles as f64 + miss * self.cfg.ram_miss_penalty_cycles as f64)
+    }
+
+    pub fn view(&self) -> L2View {
+        let view = self.cache.view();
+        L2View {
+            config: self.cfg.clone(),
+            tag_bits: view.tag_bits,
+            index_bits: view.index_bits,
+            offset_bits: view.offset_bits,
+            stats: view.stats,
+            hit_rate: view.hit_rate,
+            amat_cycles: self.amat(),
+            last_access: view.last_access,
+            lines: view.lines,
+        }
+    }
+
+    pub fn summary(&self) -> L2Summary {
+        let s = self.stats();
+        L2Summary {
+            accesses: s.accesses,
+            hits: s.hits,
+            misses: s.misses,
+            hit_rate: s.hit_rate(),
+            writebacks: s.writebacks,
+            amat_cycles: self.amat(),
+        }
+    }
+}
+
+/// Estado serializable de L2, con la misma forma que [`CacheView`].
+#[derive(Clone, Debug, Serialize)]
+pub struct L2View {
+    pub config: L2Config,
+    pub tag_bits: u32,
+    pub index_bits: u32,
+    pub offset_bits: u32,
+    pub stats: CacheStats,
+    pub hit_rate: Option<f64>,
+    pub amat_cycles: Option<f64>,
+    pub last_access: Option<CacheAccess>,
+    pub lines: Vec<LineView>,
+}
+
+/// Métricas de L2.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct L2Summary {
+    pub accesses: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub hit_rate: Option<f64>,
+    pub writebacks: u64,
+    /// Coste medio de una consulta: `hit_penalty + tasa de fallos × ram_miss_penalty`.
+    pub amat_cycles: Option<f64>,
+}
+
+/// Tiempo medio de acceso a memoria visto por el procesador, en ciclos: 1 si acierta L1 más la
+/// tasa de fallos por el coste del siguiente nivel. Nulo hasta el primer acceso.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Amat {
+    pub instruction: Option<f64>,
+    pub data: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -181,7 +336,7 @@ impl Cache {
     /// Acceso contenido en una única línea. Devuelve los ciclos de penalización.
     fn access(
         &mut self,
-        ram: &mut Memory,
+        next: &mut Next,
         addr: u32,
         kind: AccessKind,
         cycle: u64,
@@ -219,7 +374,7 @@ impl Cache {
                     self.stats.read_misses += 1;
                 }
                 (!is_write || self.cfg.write_allocate)
-                    .then(|| self.fill(ram, tag, index, &mut trace))
+                    .then(|| self.fill(next, tag, index, &mut trace))
             }
         };
         trace.way = way;
@@ -240,7 +395,8 @@ impl Cache {
         }
         if let Chunk::Write(src) = chunk {
             if way.is_none() || self.cfg.write_policy == WritePolicy::WriteThrough {
-                ram.write_bytes(addr, src);
+                // El búfer de escritura absorbe el coste.
+                next.write(addr, src);
             }
         }
         self.last = Some(trace);
@@ -248,7 +404,7 @@ impl Cache {
     }
 
     /// Desaloja una víctima si hace falta y trae la línea pedida.
-    fn fill(&mut self, ram: &mut Memory, tag: u32, index: u32, trace: &mut CacheAccess) -> u32 {
+    fn fill(&mut self, next: &mut Next, tag: u32, index: u32, trace: &mut CacheAccess) -> u32 {
         let way = self.pick_victim(index);
         let slot = (index * self.cfg.ways + way) as usize;
         let range = self.data_range(slot);
@@ -259,12 +415,21 @@ impl Cache {
             if victim.dirty {
                 self.stats.writebacks += 1;
                 trace.writeback = true;
-                trace.stall_cycles += self.cfg.miss_penalty_cycles;
-                ram.write_bytes(self.line_base(victim.tag, index), &self.data[range.clone()]);
+                let base = self.line_base(victim.tag, index);
+                trace.stall_cycles += next
+                    .write(base, &self.data[range.clone()])
+                    .unwrap_or(self.cfg.miss_penalty_cycles);
             }
         }
-        ram.read_bytes(self.line_base(tag, index), &mut self.data[range]);
-        trace.stall_cycles += self.cfg.miss_penalty_cycles;
+        let base = self.line_base(tag, index);
+        // Una línea traída para escribir en ella se lee del nivel siguiente.
+        let kind = match trace.kind {
+            AccessKind::Store => AccessKind::Load,
+            k => k,
+        };
+        trace.stall_cycles += next
+            .read(base, &mut self.data[range], kind)
+            .unwrap_or(self.cfg.miss_penalty_cycles);
         self.lines[slot] = Line {
             valid: true,
             dirty: false,
@@ -283,13 +448,13 @@ impl Cache {
         Some(self.data[self.data_range(slot).start + offset as usize])
     }
 
-    /// Vuelca las líneas sucias a RAM y las deja limpias.
-    fn flush(&mut self, ram: &mut Memory) {
+    /// Vuelca las líneas sucias al nivel siguiente y las deja limpias.
+    fn flush(&mut self, next: &mut Next) {
         for slot in 0..self.lines.len() {
             let line = self.lines[slot];
             if line.valid && line.dirty {
                 let base = self.line_base(line.tag, slot as u32 / self.cfg.ways);
-                ram.write_bytes(base, &self.data[self.data_range(slot)]);
+                next.write(base, &self.data[self.data_range(slot)]);
                 self.lines[slot].dirty = false;
                 self.stats.writebacks += 1;
             }
@@ -351,6 +516,7 @@ pub struct MemorySystem {
     pub soc: Soc,
     l1i: Option<Cache>,
     l1d: Option<Cache>,
+    l2: Option<L2>,
     writes: VecDeque<WriteRecord>,
 }
 
@@ -362,8 +528,18 @@ impl MemorySystem {
             ram,
             l1i: make(l1i),
             l1d: make(l1d),
+            l2: None,
             writes: VecDeque::new(),
         }
+    }
+
+    /// Añade una L2 entre las L1 y la RAM, si está activada.
+    pub fn with_l2(mut self, cfg: &L2Config) -> Self {
+        self.l2 = cfg.enabled.then(|| L2 {
+            cache: Cache::new(cfg.as_cache()),
+            cfg: cfg.clone(),
+        });
+        self
     }
 
     pub fn l1i(&self) -> Option<&Cache> {
@@ -371,6 +547,30 @@ impl MemorySystem {
     }
     pub fn l1d(&self) -> Option<&Cache> {
         self.l1d.as_ref()
+    }
+    pub fn l2(&self) -> Option<&L2> {
+        self.l2.as_ref()
+    }
+
+    pub fn amat(&self) -> Amat {
+        let through = |l1: Option<&Cache>| {
+            let l2 = self.l2.as_ref();
+            // Sin L1 todos los accesos pasan al nivel siguiente.
+            let miss = match l1 {
+                Some(c) => 1.0 - c.stats.hit_rate()?,
+                None => 1.0,
+            };
+            let next = match (l2, l1) {
+                (Some(l2), _) if miss > 0.0 => l2.amat()?,
+                (None, Some(c)) => c.cfg.miss_penalty_cycles as f64,
+                _ => 0.0,
+            };
+            Some(1.0 + miss * next)
+        };
+        Amat {
+            instruction: through(self.l1i()),
+            data: through(self.l1d()),
+        }
     }
 
     /// Últimas escrituras, de la más antigua a la más reciente.
@@ -381,14 +581,13 @@ impl MemorySystem {
     /// Busca una instrucción. Devuelve `(palabra, ciclos de penalización)`.
     pub fn fetch(&mut self, pc: u32, cycle: u64) -> Result<(u32, u32), MemFault> {
         self.ram.check(pc, 4, AccessKind::Fetch)?;
-        Ok(Self::read(
-            &mut self.ram,
-            self.l1i.as_mut(),
-            pc,
-            4,
-            AccessKind::Fetch,
+        let mut next = Next {
+            ram: &mut self.ram,
+            l2: self.l2.as_mut(),
             cycle,
-        ))
+        };
+        let l1 = self.l1i.as_mut();
+        Ok(Self::read(&mut next, l1, pc, 4, AccessKind::Fetch))
     }
 
     /// Comprueba una carga o un almacenamiento, sea en RAM o en un periférico.
@@ -412,35 +611,34 @@ impl MemorySystem {
         if self.soc.claims(addr) {
             return Ok((self.soc.read(addr, width), 0));
         }
-        Ok(Self::read(
-            &mut self.ram,
-            self.l1d.as_mut(),
-            addr,
-            width,
-            AccessKind::Load,
+        let mut next = Next {
+            ram: &mut self.ram,
+            l2: self.l2.as_mut(),
             cycle,
-        ))
+        };
+        let l1 = self.l1d.as_mut();
+        Ok(Self::read(&mut next, l1, addr, width, AccessKind::Load))
     }
 
     fn read(
-        ram: &mut Memory,
+        next: &mut Next,
         cache: Option<&mut Cache>,
         addr: u32,
         width: u32,
         kind: AccessKind,
-        cycle: u64,
     ) -> (u32, u32) {
+        let cycle = next.cycle;
         let mut buf = [0u8; 4];
         let bytes = &mut buf[..width as usize];
         let mut stall = 0;
         match cache {
-            None => ram.read_bytes(addr, bytes),
+            None => stall = next.read(addr, bytes, kind).unwrap_or(0),
             Some(c) => {
                 let split = line_split(c, addr, width);
                 let (lo, hi) = bytes.split_at_mut(split);
-                stall += c.access(ram, addr, kind, cycle, Chunk::Read(lo));
+                stall += c.access(next, addr, kind, cycle, Chunk::Read(lo));
                 if !hi.is_empty() {
-                    stall += c.access(ram, addr + split as u32, kind, cycle, Chunk::Read(hi));
+                    stall += c.access(next, addr + split as u32, kind, cycle, Chunk::Read(hi));
                 }
             }
         }
@@ -465,15 +663,22 @@ impl MemorySystem {
         let buf = value.to_le_bytes();
         let bytes = &buf[..width as usize];
         let mut stall = 0;
+        let mut next = Next {
+            ram: &mut self.ram,
+            l2: self.l2.as_mut(),
+            cycle,
+        };
         match self.l1d.as_mut() {
-            None => self.ram.write_bytes(addr, bytes),
+            None => {
+                next.write(addr, bytes);
+            }
             Some(c) => {
                 let split = line_split(c, addr, width);
                 let (lo, hi) = bytes.split_at(split);
-                let (ram, kind) = (&mut self.ram, AccessKind::Store);
-                stall += c.access(ram, addr, kind, cycle, Chunk::Write(lo));
+                let (next, kind) = (&mut next, AccessKind::Store);
+                stall += c.access(next, addr, kind, cycle, Chunk::Write(lo));
                 if !hi.is_empty() {
-                    stall += c.access(ram, addr + split as u32, kind, cycle, Chunk::Write(hi));
+                    stall += c.access(next, addr + split as u32, kind, cycle, Chunk::Write(hi));
                 }
             }
         }
@@ -494,7 +699,7 @@ impl MemorySystem {
         });
     }
 
-    /// Valor arquitectónico (coherente con L1D) sin alterar cachés ni estadísticas.
+    /// Valor arquitectónico (coherente con L1D y L2) sin alterar cachés ni estadísticas.
     pub fn peek(&self, addr: u32, width: u32) -> u32 {
         let mut buf = [0; 4];
         self.peek_bytes(addr, &mut buf[..width as usize]);
@@ -507,16 +712,31 @@ impl MemorySystem {
             let a = addr.wrapping_add(i as u32);
             if self.soc.claims(a) {
                 *b = self.soc.peek_byte(a);
-            } else if let Some(v) = self.l1d.as_ref().and_then(|c| c.peek(a)) {
+                continue;
+            }
+            let l1 = self.l1d.as_ref().and_then(|c| c.peek(a));
+            if let Some(v) = l1.or_else(|| self.l2.as_ref()?.cache.peek(a)) {
                 *b = v;
             }
         }
     }
 
-    /// Vuelca L1D a RAM.
+    /// Vuelca L1D a L2 y L2 a RAM.
     pub fn flush(&mut self) {
+        let mut next = Next {
+            ram: &mut self.ram,
+            l2: self.l2.as_mut(),
+            cycle: 0,
+        };
         if let Some(c) = self.l1d.as_mut() {
-            c.flush(&mut self.ram);
+            c.flush(&mut next);
+        }
+        if let Some(l2) = self.l2.as_mut() {
+            l2.cache.flush(&mut Next {
+                ram: &mut self.ram,
+                l2: None,
+                cycle: 0,
+            });
         }
     }
 }

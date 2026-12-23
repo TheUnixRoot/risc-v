@@ -1,6 +1,6 @@
 //! Fachada del simulador: motor + historial + puntos de ruptura.
 
-use crate::cache::{CacheView, WriteRecord};
+use crate::cache::{Amat, CacheView, L2Summary, L2View, WriteRecord};
 use crate::config::{Mode, SimConfig};
 use crate::disasm::{disassemble_at, SymbolMap};
 use crate::machine::{Arch, Halt, RegWrite};
@@ -251,7 +251,7 @@ impl Simulator {
         out
     }
 
-    /// Vuelca L1D a RAM (para comparar el estado final de la memoria).
+    /// Vuelca las cachés a RAM (para comparar el estado final de la memoria).
     pub fn flush_caches(&mut self) {
         self.engine.arch_mut().sys.flush();
     }
@@ -305,19 +305,27 @@ impl Simulator {
             last_instruction: last,
             l1i: arch.sys.l1i().map(|c| c.view()),
             l1d: arch.sys.l1d().map(|c| c.view()),
+            l2: arch.sys.l2().map(|c| c.view()),
+            amat: arch.sys.amat(),
             console: ConsoleView {
                 text: arch.console.text(),
                 truncated: arch.console.truncated(),
             },
             recent_writes: arch.sys.recent_writes().copied().collect(),
             breakpoints: self.breakpoints.iter().copied().collect(),
-            soc: SocState {
-                devices: arch.sys.soc.view(),
-                m_csrs: arch
-                    .csrs
-                    .view(arch.mscratch, arch.sys.soc.pending_interrupts()),
-                traps_taken: arch.csrs.traps_taken,
-            },
+            soc: self.soc_state(),
+        }
+    }
+
+    /// Periféricos, CSR de modo máquina y resumen de L2.
+    pub fn soc_state(&self) -> SocState {
+        let arch = self.arch();
+        let pending = arch.sys.soc.pending_interrupts();
+        SocState {
+            devices: arch.sys.soc.view(),
+            m_csrs: arch.csrs.view(arch.mscratch, pending),
+            traps_taken: arch.csrs.traps_taken,
+            l2_cache: arch.sys.l2().map(|c| c.summary()),
         }
     }
 
@@ -353,6 +361,8 @@ pub struct SocState {
     pub devices: SocView,
     pub m_csrs: MachineView,
     pub traps_taken: u64,
+    /// Nulo si L2 está desactivada.
+    pub l2_cache: Option<L2Summary>,
 }
 
 /// Instantánea serializable de la máquina.
@@ -375,6 +385,8 @@ pub struct StateView {
     pub last_instruction: Option<ExecutedView>,
     pub l1i: Option<CacheView>,
     pub l1d: Option<CacheView>,
+    pub l2: Option<L2View>,
+    pub amat: Amat,
     pub console: ConsoleView,
     pub recent_writes: Vec<WriteRecord>,
     pub breakpoints: Vec<u32>,

@@ -119,7 +119,8 @@ impl Arch {
                 program.build_memory(cfg.allow_misaligned),
                 &cfg.l1i,
                 &cfg.l1d,
-            ),
+            )
+            .with_l2(&cfg.l2),
             console: Console::default(),
             heap: Heap {
                 start: program.heap_start,

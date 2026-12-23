@@ -14,12 +14,14 @@ const STRING_LIMIT: u32 = 64 * 1024;
 pub struct Console {
     bytes: Vec<u8>,
     truncated: bool,
+    requested: u64,
 }
 
 impl Console {
     pub fn push(&mut self, data: &[u8]) {
         let room = CONSOLE_LIMIT - self.bytes.len();
         self.truncated |= data.len() > room;
+        self.requested += data.len() as u64;
         self.bytes.extend_from_slice(&data[..data.len().min(room)]);
     }
     pub fn text(&self) -> String {
@@ -27,6 +29,10 @@ impl Console {
     }
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+    /// Bytes que el programa ha querido imprimir, incluidos los descartados.
+    pub fn requested(&self) -> u64 {
+        self.requested
     }
     /// Se descartó salida por superar [`CONSOLE_LIMIT`].
     pub fn truncated(&self) -> bool {

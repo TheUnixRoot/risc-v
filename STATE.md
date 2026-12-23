@@ -17,7 +17,7 @@
 - [x] H9 · Modo máquina: CSR, `mret`, `wfi`, excepciones e interrupciones precisas en los dos motores
 - [x] H10 · Caché L2 unificada, AMAT y coherencia L1D→L2→RAM
 - [x] H11 · Ráfagas (`/api/run-burst`), framebuffer compacto y endpoints `/api/soc/*`
-- [ ] H12 · Pestaña «SoC & Pantalla 64×64», L2 en la interfaz y ejemplos 07–10
+- [x] H12 · Pestaña «SoC & Pantalla 64×64», L2 en la interfaz y ejemplos 07–10
 - [ ] H13 · Verificación integral v2, Docker, README y `DONE_V2.flag`
 
 ## Decisiones de diseño
@@ -48,3 +48,7 @@
 - **Pantalla por la API**: RGB de 24 bits en base64 (16 KiB). `version` es un hash del contenido; el cliente lo devuelve en `since` y recibe `dirty: false` sin píxeles si no ha cambiado. No hay estado por cliente en el servidor.
 - **Modo rápido**: `run_burst(fast)` no guarda historial ni Gantt; el historial vuelve a empezar al final de la ráfaga.
 - **Botones**: `/api/soc/input` sin `key` encola la tecla de cada botón recién pulsado (W, S, A, D, espacio, salto de línea).
+- **Breakpoints en el pipeline**: se detiene al terminar ID, salvo que una instrucción de sistema o una interrupción habilitada pueda anular la instrucción; entonces se decide simulando un tick en una copia, justo antes de MEM. Así nunca se para después de un efecto MMIO ni dos veces por la misma ejecución.
+- **Modo turbo de la interfaz**: cada fotograma del navegador simula el tiempo real transcurrido a un reloj elegible (8 MHz por defecto), con ráfagas que paran en `FB_COMMIT`. El reloj evita que un juego vaya demasiado rápido; Snake y la demo 09 marcan su ritmo con `mtimecmp`.
+- **Teclado**: los mandos solo atienden al teclado con el foco dentro de la pestaña del SoC y fuera de sus cajas de texto.
+- **Ejemplos del SoC** (`Example.soc`): no terminan; los tests los comparan por fotogramas en vez de esperar a su final.

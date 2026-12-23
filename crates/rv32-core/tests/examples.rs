@@ -4,8 +4,10 @@
 mod common;
 
 use common::{asm, run_single};
+use rv32_core::config::{CacheConfig, L2Config, Mode, SimConfig};
 use rv32_core::examples::{all, find};
 use rv32_core::machine::Halt;
+use rv32_core::simulator::{Burst, Simulator, StopReason};
 
 fn check(id: &str, output: &str) {
     let m = run_single(&asm(find(id).expect("existe").source));
@@ -16,7 +18,8 @@ fn check(id: &str, output: &str) {
 #[test]
 fn catalogue_is_complete() {
     let ids: Vec<_> = all().iter().map(|e| e.id).collect();
-    assert_eq!(ids.len(), 6);
+    assert_eq!(ids.len(), 10);
+    assert_eq!(all().iter().filter(|e| e.soc).count(), 4);
     assert!(ids.windows(2).all(|w| w[0] < w[1]));
     assert!(all().iter().all(|e| e.recommended.validate().is_ok()));
     assert!(find("01_fibonacci.s").is_some() && find("nada").is_none());
@@ -75,4 +78,303 @@ fn ternary_gemv() {
         cost("Ternaria RV32I: ") < cost("Multiplicación RV32M: "),
         "{out}"
     );
+}
+
+// --- SoC -------------------------------------------------------------------
+
+/// Monociclo, pipeline y pipeline con toda la jerarquía de cachés.
+fn machines(src: &str) -> [Simulator; 3] {
+    let mut caches = SimConfig {
+        l1i: CacheConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        l2: L2Config {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    caches.l1d = caches.l1i.clone();
+    let single = SimConfig {
+        mode: Mode::Single,
+        ..Default::default()
+    };
+    [single, SimConfig::default(), caches].map(|c| Simulator::new(asm(src), c).unwrap())
+}
+
+fn source(id: &str) -> &'static str {
+    find(id).unwrap().source
+}
+
+/// Avanza hasta el siguiente fotograma confirmado y devuelve la pantalla.
+fn frame(s: &mut Simulator) -> Vec<u32> {
+    let burst = Burst {
+        max_cycles: 3_000_000,
+        fast: true,
+        stop_on_frame_commit: true,
+    };
+    assert_eq!(s.run_burst(&burst, || true), StopReason::FrameCommit);
+    s.arch().sys.soc.screen().to_vec()
+}
+
+fn run(s: &mut Simulator, max_cycles: u64) {
+    let burst = Burst {
+        max_cycles,
+        fast: true,
+        stop_on_frame_commit: false,
+    };
+    assert_eq!(s.run_burst(&burst, || true), StopReason::MaxCycles);
+}
+
+#[test]
+fn game_of_life_follows_the_rules_on_every_machine() {
+    const BORN: u32 = 0x80FF60;
+    const DIED: u32 = 0x601010;
+    const LIVES: u32 = 0x2080FF;
+    let mut sims = machines(source("07_game_of_life_64x64"));
+    let mut previous: Option<Vec<u32>> = None;
+    for generation in 1..=4 {
+        let [a, b, c] = &mut sims;
+        let screen = frame(a);
+        assert!(screen == frame(b), "generación {generation}: pipeline");
+        assert!(screen == frame(c), "generación {generation}: con cachés");
+        assert_eq!(a.arch().sys.soc.seven_seg(), generation);
+        assert!(screen.iter().filter(|p| **p != 0).count() > 150);
+        if let Some(old) = &previous {
+            assert!(screen != *old);
+            // Regla B3/S23 sobre un toro, calculada aparte.
+            let alive = |x: usize, y: usize| matches!(old[y % 64 * 64 + x % 64], BORN | LIVES);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let n = [
+                        (63, 63),
+                        (0, 63),
+                        (1, 63),
+                        (63, 0),
+                        (1, 0),
+                        (63, 1),
+                        (0, 1),
+                        (1, 1),
+                    ]
+                    .iter()
+                    .filter(|(dx, dy)| alive(x + dx, y + dy))
+                    .count();
+                    let expected = match (alive(x, y), n) {
+                        (false, 3) => BORN,
+                        (true, 2 | 3) => LIVES,
+                        (true, _) => DIED,
+                        _ => 0,
+                    };
+                    assert_eq!(screen[y * 64 + x], expected, "({x}, {y})");
+                }
+            }
+        }
+        previous = Some(screen);
+    }
+    // ESPACIO siembra más ruido.
+    let [mut s, ..] = sims;
+    let before = frame(&mut s).iter().filter(|p| **p == BORN).count();
+    s.with_soc(|soc| soc.push_key(b' '));
+    frame(&mut s);
+    let after = frame(&mut s).iter().filter(|p| **p == BORN).count();
+    assert!(after > before + 50, "{before} -> {after}");
+}
+
+const HEAD: u32 = 0xC0FF40;
+const FRUIT: u32 = 0xFF3030;
+const BODY: u32 = 0x20A040;
+
+/// Snake con pasos cortos para que la prueba sea rápida.
+fn snake() -> String {
+    let src = source("08_snake_64x64");
+    let fast = src
+        .replace(".eqv PAUSA,      1200000", ".eqv PAUSA, 2500")
+        .replace(".eqv PAUSA_MIN,  500000", ".eqv PAUSA_MIN, 2000")
+        .replace(".eqv ACELERA,    35000", ".eqv ACELERA, 100");
+    assert_eq!(
+        fast.matches(", 2500\n").count() + fast.matches(", 2500 ").count(),
+        1
+    );
+    fast
+}
+
+/// Casilla (x, y) del único bloque de ese color.
+fn cell(screen: &[u32], color: u32) -> Option<(i32, i32)> {
+    let at = screen.iter().position(|p| *p == color)?;
+    let (x, y) = (at % 64 / 4, at / 256);
+    for (dy, dx) in (0..16).map(|i| (i / 4, i % 4)) {
+        assert_eq!(
+            screen[(y * 4 + dy) * 64 + x * 4 + dx],
+            color,
+            "bloque de 4×4"
+        );
+    }
+    Some((x as i32, y as i32))
+}
+
+#[test]
+fn snake_moves_with_the_buttons() {
+    for mut s in machines(&snake()) {
+        let screen = frame(&mut s);
+        assert_eq!(cell(&screen, HEAD), Some((5, 8)));
+        assert_eq!(screen.iter().filter(|p| **p == BODY).count(), 3 * 16);
+        assert!(cell(&screen, FRUIT).is_some());
+        assert_eq!(cell(&frame(&mut s), HEAD), Some((6, 8)));
+        // Izquierda es un giro de 180°: se ignora.
+        s.with_soc(|soc| soc.set_buttons(4));
+        assert_eq!(cell(&frame(&mut s), HEAD), Some((7, 8)));
+        // Abajo, y mantenerlo pulsado no impide girar después con otro botón.
+        s.with_soc(|soc| soc.set_buttons(2));
+        assert_eq!(cell(&frame(&mut s), HEAD), Some((7, 9)));
+        s.with_soc(|soc| soc.set_buttons(2 | 4));
+        assert_eq!(cell(&frame(&mut s), HEAD), Some((6, 9)));
+        assert_eq!(cell(&frame(&mut s), HEAD), Some((5, 9)));
+        // Dos teclas rápidas en la cola: un giro por paso.
+        s.with_soc(|soc| {
+            soc.push_key(b's');
+            soc.push_key(b'd');
+        });
+        assert_eq!(cell(&frame(&mut s), HEAD), Some((5, 10)));
+        assert_eq!(cell(&frame(&mut s), HEAD), Some((6, 10)));
+    }
+}
+
+/// Una partida completa jugada por un piloto automático, con fin y reinicio.
+#[test]
+fn snake_eats_grows_dies_and_restarts() {
+    let [_, mut s, _] = machines(&snake());
+    let mut screen = frame(&mut s);
+    let mut dir = (1, 0);
+    let mut eaten = 0;
+    for _ in 0..400 {
+        if eaten == 5 {
+            break;
+        }
+        let (h, f) = (cell(&screen, HEAD).unwrap(), cell(&screen, FRUIT).unwrap());
+        let free = |(dx, dy): (i32, i32)| {
+            let (x, y) = (h.0 + dx, h.1 + dy);
+            (0..16).contains(&x)
+                && (0..16).contains(&y)
+                && screen[(y * 256 + x * 4) as usize] != BODY
+        };
+        let best = [(0, -1), (0, 1), (-1, 0), (1, 0)]
+            .into_iter()
+            .enumerate()
+            .filter(|(_, d)| free(*d) && (d.0 + dir.0, d.1 + dir.1) != (0, 0))
+            .min_by_key(|(_, d)| (h.0 + d.0 - f.0).abs() + (h.1 + d.1 - f.1).abs())
+            .expect("hay salida");
+        dir = best.1;
+        s.with_soc(|soc| {
+            soc.set_buttons(0);
+            soc.push_key(b"wsad"[best.0]);
+        });
+        screen = frame(&mut s);
+        if cell(&screen, HEAD) == Some(f) {
+            eaten += 1;
+            let soc = &s.arch().sys.soc;
+            assert_eq!((soc.seven_seg(), soc.leds()), (eaten, (1 << eaten) - 1));
+            let body = screen.iter().filter(|p| **p == BODY).count();
+            assert_eq!(body, (3 + eaten as usize) * 16);
+        }
+    }
+    assert_eq!(eaten, 5);
+
+    // Contra la pared: sin tocar nada acaba chocando y la pantalla se tiñe de rojo.
+    s.with_soc(|soc| soc.set_buttons(0));
+    let red = |screen: &[u32]| {
+        let at = |p: &u32| p >> 16 > 0x40 && p & 0xFFFF <= 0x2020;
+        screen.iter().filter(|p| at(p)).count()
+    };
+    let mut frames = 0;
+    while red(&frame(&mut s)) < 4096 {
+        frames += 1;
+        assert!(frames < 60, "no termina");
+    }
+    assert_eq!(s.arch().sys.soc.seven_seg(), 5);
+    // Sigue parpadeando hasta que se pide otra partida.
+    let (a, b) = (frame(&mut s), frame(&mut s));
+    assert!(a != b);
+    for restart in *b"\n " {
+        s.with_soc(|soc| soc.push_key(restart));
+        let screen = frame(&mut s);
+        assert_eq!(cell(&screen, HEAD), Some((5, 8)));
+        assert_eq!(s.arch().sys.soc.seven_seg(), 0);
+        while red(&frame(&mut s)) < 4096 {}
+        frame(&mut s);
+    }
+    // También con el botón START.
+    s.with_soc(|soc| soc.set_buttons(1 << 5));
+    assert_eq!(cell(&frame(&mut s), HEAD), Some((5, 8)));
+}
+
+#[test]
+fn timer_demo_runs_two_tasks_at_once() {
+    // Con un periodo más corto, para que la prueba sea rápida.
+    let original = source("09_timer_irq_soc");
+    let src = original.replace(".eqv PERIODO,    400000", ".eqv PERIODO, 60000");
+    assert!(src != original);
+    for mut s in machines(&src) {
+        let mut leds = Vec::new();
+        let mut screens = Vec::new();
+        for n in 1..=5 {
+            screens.push(frame(&mut s));
+            let soc = &s.arch().sys.soc;
+            assert_eq!(soc.seven_seg(), n);
+            leds.push(soc.leds());
+        }
+        assert!(s.metrics().traps_taken >= 3);
+        assert_eq!(s.metrics().traps_taken, 5);
+        assert_eq!(leds, [2, 4, 8, 16, 32]);
+        assert!(screens.windows(2).all(|w| w[0] != w[1]), "barras animadas");
+        // Los periodos son exactos: no se acumulan retrasos.
+        let now = s.arch().cycle;
+        assert!((300_000..310_000).contains(&now), "{now}");
+        // Los interruptores cambian el fondo sin parar las interrupciones.
+        let top = s.arch().sys.soc.live_pixels()[0];
+        s.with_soc(|soc| soc.set_switches(0b0000_0111));
+        frame(&mut s);
+        let red = s.arch().sys.soc.live_pixels()[..2048].to_vec();
+        assert!(red[0] != top && red.iter().all(|p| *p == red[0]));
+        assert_eq!(red[0] >> 16, 252);
+        // La luz rebota en los extremos.
+        for _ in 0..34 {
+            frame(&mut s);
+            assert_eq!(s.arch().sys.soc.leds().count_ones(), 1);
+        }
+        assert_eq!(s.arch().sys.soc.seven_seg(), 40);
+        assert_eq!(s.arch().sys.soc.leds(), 1 << 10);
+    }
+}
+
+#[test]
+fn uart_console_answers_commands() {
+    for mut s in machines(source("10_uart_console_soc")) {
+        run(&mut s, 60_000);
+        let log = |s: &Simulator| String::from_utf8(s.arch().sys.soc.uart_log().to_vec()).unwrap();
+        assert!(log(&s).contains("Consola UART") && log(&s).ends_with("> "));
+        let mut send = |text: &str| {
+            let before = log(&s).len();
+            s.with_soc(|soc| soc.uart_receive(text.as_bytes()));
+            run(&mut s, 200_000);
+            let soc = &s.arch().sys.soc;
+            (
+                log(&s)[before..].to_owned(),
+                soc.leds(),
+                soc.screen().to_vec(),
+            )
+        };
+        assert_eq!(send("1").1, 0xFFFF);
+        let (out, leds, _) = send("0");
+        assert_eq!((out.as_str(), leds), ("LEDs apagados\n> ", 0));
+        assert_eq!(send("hola\n").0, "hola\n");
+        let (out, _, screen) = send("p");
+        assert!(out.starts_with("Degradado"));
+        assert_eq!(
+            (screen[0], screen[63], screen[4095]),
+            (0x0000FF, 0xFC0081, 0xFCFC03)
+        );
+        let (_, _, screen) = send("c");
+        assert!(screen.iter().all(|p| *p == 0));
+    }
 }

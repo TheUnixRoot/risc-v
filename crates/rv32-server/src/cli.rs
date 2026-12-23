@@ -336,6 +336,14 @@ fn print_report(
     if !arch.console.bytes().is_empty() && !arch.console.bytes().ends_with(b"\n") {
         writeln!(out)?;
     }
+    let uart = arch.sys.soc.uart_log();
+    if !uart.is_empty() {
+        writeln!(out, "── salida de la UART")?;
+        out.write_all(uart)?;
+        if !uart.ends_with(b"\n") {
+            writeln!(out)?;
+        }
+    }
     let m: Metrics = sim.metrics();
     writeln!(out, "── {}", stop_message(sim, stop))?;
     writeln!(

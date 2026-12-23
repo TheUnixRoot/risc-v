@@ -1,8 +1,13 @@
-// Inspección de L1I y L1D.
+// Inspección de L1I, L1D y L2, y tiempo medio de acceso (AMAT).
 import { h, hex, num, pct } from './util.js';
 
 const PAGE = 32;
 const REPL = { lru: 'LRU', fifo: 'FIFO', random: 'aleatorio' };
+const EMPTY = {
+  l1i: 'L1I está desactivada: las búsquedas van directas al nivel siguiente.',
+  l1d: 'L1D está desactivada: los datos van directos al nivel siguiente.',
+  l2: 'L2 está desactivada: los fallos de L1 van directos a RAM con su propia penalización.',
+};
 const KIND = { fetch: 'búsqueda', load: 'lectura', store: 'escritura' };
 
 export function describeCache(c) {
@@ -13,7 +18,7 @@ export function describeCache(c) {
 export class CacheView {
   constructor(root, { onEnable }) {
     this.box = h('div', { class: 'caches' });
-    this.page = { l1i: 0, l1d: 0 };
+    this.page = { l1i: 0, l1d: 0, l2: 0 };
     this.seen = {};
     this.onEnable = onEnable;
     root.append(this.box);
@@ -24,7 +29,7 @@ export class CacheView {
     // Al repintar se conservan el foco y el desplazamiento de cada tabla.
     const focus = document.activeElement?.dataset?.focus;
     const scroll = [...this.box.querySelectorAll('.sets')].map((e) => [e.dataset.focus, e.scrollTop, e.scrollLeft]);
-    this.box.replaceChildren(this.card('l1i', 'L1I', 'instrucciones'), this.card('l1d', 'L1D', 'datos'));
+    this.box.replaceChildren(this.amat(), this.card('l1i', 'L1I', 'instrucciones'), this.card('l1d', 'L1D', 'datos'), this.card('l2', 'L2', 'unificada'));
     const find = (id) => this.box.querySelector(`[data-focus="${id}"]`);
     for (const [id, top, left] of scroll) {
       const el = find(id);
@@ -36,16 +41,37 @@ export class CacheView {
     }
   }
 
+  /** Camino de un acceso: qué fracción llega a cada nivel y cuánto cuesta de media. */
+  amat() {
+    const { l1i, l1d, l2, amat } = this.state;
+    const cycles = (x) => (x == null ? '–' : x.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+    const box = (title, big, small, cls = '') => h('div', { class: `level ${cls}` }, h('span', { class: 'muted' }, title), h('b', {}, big), h('small', { class: 'muted' }, small));
+    const l1 = (c) => (c ? `${pct(c.hit_rate)} aciertos` : 'desactivada');
+    const arrow = (text) => h('span', { class: 'arrow muted' }, h('span', {}, text), h('i', { 'aria-hidden': 'true' }, '→'));
+    const misses = (l1i?.stats.misses ?? 0) + (l1d?.stats.misses ?? 0);
+    return h('section', { class: 'cache amat', 'aria-label': 'Tiempo medio de acceso a memoria' },
+      h('div', { class: 'cache-head' }, h('h2', {}, 'AMAT · tiempo medio de acceso'), h('span', { class: 'muted' }, 'ciclos por acceso')),
+      h('div', { class: 'levels' },
+        box('Instrucciones', cycles(amat.instruction), `L1I: ${l1(l1i)}`, 'f-off'),
+        box('Datos', cycles(amat.data), `L1D: ${l1(l1d)}`, 'f-tag'),
+        arrow(l1i || l1d ? `${num(misses)} fallos de L1` : 'todos los accesos'),
+        l2 ? box('L2', cycles(l2.amat_cycles), `${pct(l2.hit_rate)} aciertos`, 'f-idx') : box('L2', '–', 'desactivada'),
+        arrow(l2 ? `${num(l2.stats.misses)} fallos de L2` : ''),
+        box('RAM', l2 ? `+${num(l2.config.ram_miss_penalty_cycles)}` : l1i || l1d ? `+${num((l1i ?? l1d).config.miss_penalty_cycles)}` : '0', 'ciclos por línea')));
+  }
+
   card(key, name, what) {
     const c = this.state[key];
     const head = (...extra) => h('div', { class: 'cache-head' }, h('h2', {}, `${name} · ${what}`), ...extra);
     if (!c) {
       return h('section', { class: 'cache' }, head(),
-        h('div', { class: 'empty' }, h('p', {}, `${name} está desactivada: los accesos van directos a memoria sin penalización.`),
+        h('div', { class: 'empty' }, h('p', {}, EMPTY[key]),
           h('button', { class: 'btn', onclick: () => this.onEnable(key) }, `Activar ${name} y reiniciar`)));
     }
     const st = c.stats;
-    const policy = `${REPL[c.config.replacement]}${key === 'l1d' ? ` · ${c.config.write_policy === 'write_back' ? 'write-back' : 'write-through'}` : ''} · ${c.config.miss_penalty_cycles} ciclos por fallo`;
+    const cost = key === 'l2' ? `${c.config.hit_penalty_cycles} ciclos por acceso, +${c.config.ram_miss_penalty_cycles} si va a RAM`
+      : this.state.l2 ? 'los fallos van a L2' : `${c.config.miss_penalty_cycles} ciclos por fallo`;
+    const policy = `${REPL[c.config.replacement]}${key !== 'l1i' ? ` · ${c.config.write_policy === 'write_back' ? 'write-back' : 'write-through'}` : ''} · ${cost}`;
     const part = (cls, n) => h('span', { class: cls, style: { width: st.accesses ? `${(100 * n) / st.accesses}%` : 0 } });
     return h('section', { class: 'cache' },
       head(h('span', { class: 'muted ellipsis', title: `${describeCache(c.config)} · ${policy}` }, describeCache(c.config))),

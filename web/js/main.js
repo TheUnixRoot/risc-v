@@ -1,5 +1,5 @@
 // Punto de entrada: conecta los controles con la API y reparte el estado entre las vistas.
-import { $, h, hex, store, toast } from './util.js';
+import { $, h, hex, num, store, toast } from './util.js';
 import { api, ApiError, openSession } from './api.js';
 import { Editor } from './editor.js';
 import { Listing } from './listing.js';
@@ -7,6 +7,7 @@ import { PipelineView } from './pipeline.js';
 import { GanttView } from './gantt.js';
 import { CacheView } from './caches.js';
 import { MemoryView } from './memory.js';
+import { SocView } from './soc.js';
 import { Console, renderMetrics, renderRegisters } from './status.js';
 import { openConfig, summary } from './config.js';
 
@@ -29,6 +30,8 @@ let busy = 0;
 
 let running = false;
 let runner = Promise.resolve(); // termina cuando el bucle de ejecución se ha detenido
+let turbo = false; // la ejecución en marcha es la del modo turbo
+let inputs = Promise.resolve(); // mandos, interruptores y UART, en orden
 let wake = null; // interrumpe la espera entre dos ciclos animados
 
 const editor = new Editor({ onChange: () => { setDirty(true); store.set('rv32.source', editor.value); } });
@@ -40,6 +43,17 @@ const views = {
   cache: new CacheView($('view-cache'), { onEnable: (key) => exclusive(() => configure({ [key]: { enabled: true } })) }),
   memory: new MemoryView($('view-memory'), {
     onLost: () => action(async () => applyState(await api.state())),
+  }),
+  soc: new SocView($('view-soc'), {
+    screen: (since) => api.screen(since),
+    buttons: (mask) => feed(() => api.buttons(mask)),
+    switches: (mask) => feed(() => api.switches(mask)),
+    uart: (text) => feed(async () => {
+      const res = await api.uart(text);
+      if (res.dropped) toast(`La cola de recepción está llena: se han perdido ${res.dropped} bytes.`, 'error');
+      return res;
+    }),
+    turbo: () => toggleTurbo(),
   }),
 };
 
@@ -122,6 +136,8 @@ function renderControls() {
   for (const [id, v] of Object.entries(off)) $(`btn-${id}`).setAttribute('aria-disabled', String(Boolean(v)));
   $('btn-run').classList.toggle('running', running);
   $('run-label').textContent = running ? 'Pausar' : 'Ejecutar';
+  views.soc.setEnabled(!off.run);
+  views.soc.setTurbo(running && turbo);
   document.body.setAttribute('aria-busy', String(busy > 0));
 }
 
@@ -247,13 +263,15 @@ async function loadExample(id) {
   store.set('rv32.source', e.source);
   chosen = id;
   await assemble(`${e.id}.s`, e.recommended);
-  if (summary(state.config) !== before) toast(`Hardware ajustado para este ejemplo: ${summary(state.config)}`);
+  if (e.soc) selectTab('soc');
+  if (e.soc) toast('Este programa usa la pantalla y los mandos: pulsa «Modo Turbo Display».');
+  else if (summary(state.config) !== before) toast(`Hardware ajustado para este ejemplo: ${summary(state.config)}`);
 }
 
 async function configure(patch) {
   const res = await api.config(patch);
   if (res.state.program_id !== program.program_id) {
-    await recover({ ...state.config, ...patch, l1i: { ...state.config.l1i, ...patch.l1i }, l1d: { ...state.config.l1d, ...patch.l1d } });
+    await recover({ ...state.config, ...patch, l1i: { ...state.config.l1i, ...patch.l1i }, l1d: { ...state.config.l1d, ...patch.l1d }, l2: { ...state.config.l2, ...patch.l2 } });
     return;
   }
   applyState(res.state);
@@ -289,7 +307,8 @@ async function runLoop() {
   setStatus('running', 'Ejecutando…');
   let stop = null;
   try {
-    while (running && stop === null) {
+    if (turbo) stop = await turboLoop();
+    while (running && !turbo && stop === null) {
       const speed = Number($('speed').value);
       const started = performance.now();
       const res = await api.run(speed ? 1 : RUN_CHUNK);
@@ -305,12 +324,78 @@ async function runLoop() {
   renderControls();
 }
 
-function run() {
+function run(fast = false) {
   if (running || busy || !state || state.halt) return;
   running = true;
+  turbo = fast;
   renderControls();
   // Encadenado al anterior: pausar y reanudar deprisa nunca deja dos bucles a la vez.
   runner = runner.then(runLoop);
+}
+
+/** Envía una entrada externa sin esperar a la ejecución: también valen a mitad de una ráfaga. */
+function feed(send) {
+  inputs = inputs.then(async () => {
+    const res = await send();
+    if (program && res.program_id !== program.program_id) throw new SessionLost();
+    state.soc = res.soc;
+    views.soc.setSoc(res.soc);
+  }).catch((e) => action(() => { throw e; }));
+}
+
+const nextFrame = () => new Promise((resolve) => {
+  wake = resolve; // la pausa no espera: con la pestaña oculta no hay fotogramas
+  requestAnimationFrame(resolve);
+});
+
+/**
+ * Modo turbo: en cada fotograma del navegador simula el tiempo transcurrido al reloj elegido,
+ * deteniéndose en cada FB_COMMIT para mostrarlo. Devuelve por qué se ha parado.
+ */
+async function turboLoop() {
+  const soc = views.soc;
+  let last = performance.now();
+  let budget = 0; // ciclos que faltan por simular
+  let sample = { at: last, frames: 0, cycles: 0, drawn: 0 };
+  let synced = last - 800; // el primer refresco de los paneles llega enseguida
+  let stop = null;
+  let painted = nextFrame();
+  while (running && stop === null) {
+    // Mientras el navegador pinta un fotograma ya se simula el siguiente; más adelante, no.
+    await painted;
+    const now = performance.now();
+    // Como mucho se recuperan 100 ms: si la máquina no llega, el programa va más lento.
+    budget = Math.min(budget + soc.cyclesPerMs * (now - last), soc.cyclesPerMs * 100);
+    last = now;
+    painted = nextFrame();
+    do {
+      const res = await api.burst(Math.max(1, Math.min(RUN_CHUNK, Math.floor(budget))), soc.version);
+      if (res.program_id !== program.program_id) throw new SessionLost();
+      budget = Math.max(0, budget - res.cycles);
+      sample.cycles += res.cycles;
+      soc.setSoc(res.soc);
+      if (soc.setScreen(res.framebuffer)) sample.drawn++;
+      setStatus('running', `Turbo, ciclo ${num(res.cycle)}`);
+      if (res.stop.reason === 'frame_commit') {
+        sample.frames++;
+        break;
+      }
+      if (res.stop.reason !== 'max_cycles') stop = res.stop;
+    } while (running && stop === null && budget >= 1 && performance.now() - now < 50);
+
+    const ms = performance.now() - sample.at;
+    if (ms >= 500) {
+      soc.showFps({ fps: (1000 * (sample.frames || sample.drawn)) / ms, cyclesPerFrame: sample.frames && sample.cycles / sample.frames, hz: (1000 * sample.cycles) / ms });
+      sample = { at: performance.now(), frames: 0, cycles: 0, drawn: 0 };
+    }
+    // El resto de los paneles se refresca de vez en cuando.
+    if (running && stop === null && performance.now() - synced > 1000) {
+      applyState(await api.state(), { forward: true });
+      synced = performance.now();
+    }
+  }
+  applyState(await api.state(), { forward: true });
+  return stop;
 }
 
 function pause() {
@@ -321,6 +406,12 @@ function pause() {
 }
 
 const toggleRun = () => (running ? pause() : run());
+
+function toggleTurbo() {
+  const start = !(running && turbo);
+  const stopped = pause();
+  if (start) stopped.then(() => run(true));
+}
 
 const reset = () => state && exclusive(async () => {
   applyState((await api.reset()).state);
@@ -346,6 +437,7 @@ async function applyConfig(patch) {
 
 function selectTab(name, focus = false) {
   tab = name;
+  if (name !== 'soc') views.soc.releaseAll();
   for (const b of document.querySelectorAll('[role="tab"]')) {
     const on = b.id === `tab-${name}`;
     b.setAttribute('aria-selected', String(on));
@@ -360,7 +452,7 @@ function bind() {
   $('btn-assemble').addEventListener('click', requestAssemble);
   $('btn-step').addEventListener('click', step);
   $('btn-back').addEventListener('click', stepBack);
-  $('btn-run').addEventListener('click', toggleRun);
+  $('btn-run').addEventListener('click', () => toggleRun());
   $('btn-reset').addEventListener('click', reset);
   $('btn-config').addEventListener('click', () => state && openConfig(state.config, applyConfig));
   $('example').addEventListener('change', (e) => exclusive(() => loadExample(e.target.value)));
@@ -382,7 +474,10 @@ function bind() {
 
   const tabs = [...document.querySelectorAll('[role="tab"]')].map((b) => b.id.slice(4));
   for (const name of tabs) {
-    $(`tab-${name}`).addEventListener('click', () => selectTab(name));
+    $(`tab-${name}`).addEventListener('click', (e) => {
+      selectTab(name);
+      if (name === 'soc') views.soc.refocus(e);
+    });
     $(`tab-${name}`).addEventListener('keydown', (e) => {
       const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
       if (d) selectTab(tabs[(tabs.indexOf(name) + d + tabs.length) % tabs.length], true);

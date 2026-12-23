@@ -88,13 +88,19 @@ async fn every_example_loads_and_runs() {
     let c = Client::new();
     let (_, v) = c.get("/api/examples").await;
     let list = v["examples"].as_array().unwrap();
-    assert_eq!(list.len(), 6);
+    assert_eq!(list.len(), 10);
     for e in list {
         let body = json!({"source": e["source"], "name": e["id"], "config": e["recommended"]});
         let v = c.ok("/api/load/asm", body).await;
         assert_eq!(v["program"]["name"], e["id"]);
         assert_eq!(v["state"]["config"], e["recommended"]);
         let v = c.ok("/api/run", json!({})).await;
+        if e["soc"] == true {
+            // Los del SoC no terminan: se detienen en el límite de ciclos, sin errores.
+            assert_eq!(v["stop"]["reason"], "max_cycles", "{}", e["id"]);
+            assert!(v["state"]["halt"].is_null());
+            continue;
+        }
         assert_eq!(v["stop"]["reason"], "halted", "{}", e["id"]);
         assert_eq!(v["state"]["halt"]["reason"], "exit");
         assert_eq!(v["state"]["halt"]["code"], 0);

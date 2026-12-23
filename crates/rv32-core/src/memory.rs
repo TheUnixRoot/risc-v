@@ -154,19 +154,28 @@ impl Memory {
                 access,
             });
         }
-        let seg = self
-            .segment_at(addr)
-            .filter(|s| addr as u64 + width as u64 <= s.end())
-            .ok_or(MemFault::Unmapped {
-                addr,
-                width,
-                access,
-            })?;
-        let allowed = match access {
+        let unmapped = MemFault::Unmapped {
+            addr,
+            width,
+            access,
+        };
+        let allows = |seg: &Segment| match access {
             AccessKind::Fetch => seg.executable,
             AccessKind::Load => true,
             AccessKind::Store => seg.writable,
         };
+        let seg = self.segment_at(addr).ok_or(unmapped)?;
+        let end = addr as u64 + width as u64;
+        let mut allowed = allows(seg);
+        if end > seg.end() {
+            // No alineado y a caballo entre dos segmentos contiguos: han de permitirlo los dos.
+            let rest = u32::try_from(seg.end()).ok();
+            let next = rest.and_then(|a| self.segment_at(a)).ok_or(unmapped)?;
+            if end > next.end() {
+                return Err(unmapped);
+            }
+            allowed &= allows(next);
+        }
         if allowed {
             Ok(())
         } else {

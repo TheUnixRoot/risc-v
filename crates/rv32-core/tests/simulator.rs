@@ -284,3 +284,164 @@ fn bursts_stop_at_frames_and_on_request() {
         assert!(s.arch().cycle < 10_000);
     }
 }
+
+fn engine(mode: Mode) -> SimConfig {
+    SimConfig {
+        mode,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_long_wfi_keeps_the_diagram_bounded() {
+    let p = asm("li t0, 0x800\ncsrw mie, t0\nwfi\nli s0, 1");
+    let mut s = Simulator::new(p, engine(Mode::Pipeline)).unwrap();
+    assert_eq!(s.run(300_000), StopReason::MaxCycles);
+    let gantt = s.view().pipeline.unwrap().gantt;
+    assert_eq!(gantt.last_cycle, 300_000);
+    assert!(gantt.rows.len() >= 3);
+    for r in &gantt.rows {
+        assert_eq!((r.start, r.cells.len()), (299_941, 60));
+    }
+    // Y retroceder sigue dando exactamente el mismo diagrama.
+    let before = json(&s);
+    s.step(70);
+    assert_eq!(s.step_back(70), 70);
+    assert_eq!(json(&s), before);
+}
+
+#[test]
+fn a_breakpoint_on_wfi_stops_once() {
+    let src = "la t0, h\ncsrw mtvec, t0\nli t0, 0x02004000\nli t1, 300\nsw t1, 0(t0)\n\
+        sw zero, 4(t0)\nli t0, 0x80\ncsrw mie, t0\nw: wfi\nli s1, 1\nh: nop";
+    let p = asm(src);
+    for mode in [Mode::Single, Mode::Pipeline] {
+        let mut s = Simulator::new(p.clone(), engine(mode)).unwrap();
+        let pc = p.symbols["w"];
+        s.set_breakpoints([pc]);
+        assert_eq!(s.run(1000), StopReason::Breakpoint { pc });
+        assert_eq!(s.run(1000), StopReason::Halted, "{mode:?}");
+        assert!(s.arch().cycle > 300);
+    }
+}
+
+#[test]
+fn breakpoints_after_system_instructions_stop_before_side_effects() {
+    let system = [
+        "csrr t2, mscratch",
+        "li a7, 11\nli a0, 65\necall",
+        "li a7, 1\nwfi",
+        "nop",
+    ];
+    for before in system {
+        let src = format!(
+            "li s0, 0x40030000\nli s1, 0x40020000\nli t1, 5\n{before}\n\
+             x: sw t1, 0(s0)\nlw t3, 0(s0)\n{before}\ny: lw s5, 4(s1)\nli a7, 10\necall"
+        );
+        let p = asm(&src);
+        for mode in [Mode::Single, Mode::Pipeline] {
+            let mut s = Simulator::new(p.clone(), engine(mode)).unwrap();
+            s.with_soc(|soc| soc.uart_receive(b"k"));
+            let (x, y) = (p.symbols["x"], p.symbols["y"]);
+            s.set_breakpoints([x, y]);
+            assert_eq!(s.run(1000), StopReason::Breakpoint { pc: x });
+            assert_eq!(s.arch().sys.soc.leds(), 0, "{mode:?} {before}");
+            assert_eq!(s.run(1000), StopReason::Breakpoint { pc: y });
+            assert_eq!(s.arch().sys.soc.leds(), 5);
+            assert_eq!(
+                s.arch().sys.soc.view().uart_rx_pending,
+                1,
+                "{mode:?} {before}"
+            );
+            assert_eq!(s.run(1000), StopReason::Halted);
+            assert_eq!(s.arch().regs[21], b'k' as u32);
+        }
+    }
+}
+
+#[test]
+fn an_interrupt_does_not_repeat_a_breakpoint() {
+    for deadline in 40..80 {
+        let src = format!(
+            "la t0, h\ncsrw mtvec, t0\nli t0, 0x02004000\nli t1, {deadline}\nsw t1, 0(t0)\n\
+             sw zero, 4(t0)\nli t0, 0x80\ncsrw mie, t0\nli s1, 40\ncsrsi mstatus, 8\n\
+             b: addi s2, s2, 1\nx: addi s3, s3, 1\naddi s1, s1, -1\nbnez s1, b\n\
+             csrw mtvec, zero\nli a7, 10\necall\n\
+             h: li t0, 0x02004000\nli t1, -1\nsw t1, 0(t0)\nmret"
+        );
+        let p = asm(&src);
+        for mode in [Mode::Single, Mode::Pipeline] {
+            let mut s = Simulator::new(p.clone(), engine(mode)).unwrap();
+            s.set_breakpoints([p.symbols["x"]]);
+            let mut stops = 0;
+            while s.run(10_000) != StopReason::Halted {
+                stops += 1;
+                assert_eq!(s.arch().regs[19], stops - 1, "{mode:?} {deadline}");
+            }
+            assert_eq!((stops, s.arch().regs[19]), (40, 40), "{mode:?} {deadline}");
+            assert_eq!(s.metrics().traps_taken, 1);
+        }
+    }
+}
+
+#[test]
+fn a_burst_without_cycles_keeps_the_history() {
+    let p = asm("li t0, 1\nx: li t1, 2\nli a7, 10\necall");
+    let burst = |max_cycles| Burst {
+        max_cycles,
+        fast: true,
+        stop_on_frame_commit: false,
+    };
+    let mut s = Simulator::new(p, engine(Mode::Pipeline)).unwrap();
+    s.step(3);
+    let paused = json(&s);
+    assert_eq!(s.run_burst(&burst(0), || true), StopReason::MaxCycles);
+    assert_eq!((json(&s), s.view().can_step_back), (paused, 3));
+    s.run(1000);
+    let ended = (json(&s), s.view().can_step_back);
+    assert_eq!(s.run_burst(&burst(100), || true), StopReason::Halted);
+    assert_eq!((json(&s), s.view().can_step_back), ended);
+}
+
+#[test]
+fn printing_long_strings_checks_the_time_more_often() {
+    // Cada ecall recorre 64 KiB: hay que mirar el reloj en cada una, no cada mil.
+    let src = "li a7, 64\nli a0, 1\nla a1, v\nli a2, 65536\nb: li a0, 1\necall\nj b\n\
+        .data\nv: .space 65536";
+    let mut s = Simulator::new(asm(src), engine(Mode::Single)).unwrap();
+    let burst = Burst {
+        max_cycles: 1000,
+        fast: true,
+        stop_on_frame_commit: false,
+    };
+    let mut checks = 0;
+    s.run_burst(&burst, || {
+        checks += 1;
+        checks < 5
+    });
+    assert_eq!(checks, 5);
+    assert!(s.arch().cycle < 30, "{}", s.arch().cycle);
+}
+
+#[test]
+fn unaligned_access_across_contiguous_segments() {
+    // El final de .data y el principio del heap son contiguos.
+    let src = "li s0, 0x103FFFFE\nli t0, 0x11223344\nsw t0, 0(s0)\nlw t1, 0(s0)";
+    for mode in [Mode::Single, Mode::Pipeline] {
+        let mut cfg = engine(mode);
+        cfg.allow_misaligned = true;
+        let mut s = Simulator::new(asm(src), cfg).unwrap();
+        s.run(1000);
+        assert_eq!(s.halt(), Some(Halt::EndOfText));
+        assert_eq!(s.arch().regs[6], 0x1122_3344);
+        // Al final de la pila no hay nada contiguo.
+        let mut s = Simulator::new(asm("lw t0, 2(sp)\nli t1, 0x7FFFFFFE\nlw t0, 0(t1)"), {
+            let mut c = engine(mode);
+            c.allow_misaligned = true;
+            c
+        })
+        .unwrap();
+        s.run(1000);
+        assert!(matches!(s.halt(), Some(Halt::Trap { .. })));
+    }
+}

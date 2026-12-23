@@ -1,26 +1,33 @@
 // Panel derecho: métricas, registros y consola.
 import { $, ABI, h, hex, num, pct } from './util.js';
 
-const STACK = [['useful', 'útiles'], ['data', 'riesgos de datos'], ['control', 'saltos'], ['cache_i', 'L1I'], ['cache_d', 'L1D'], ['startup', 'arranque']];
+const STACK = [['useful', 'útiles'], ['data', 'riesgos de datos'], ['control', 'saltos'], ['cache_i', 'L1I'], ['cache_d', 'L1D'], ['trap', 'traps'], ['idle', 'WFI'], ['startup', 'arranque']];
 const dec = (x) => (x == null ? '–' : x.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 3 }));
 
 export function renderMetrics(state) {
   const m = state.metrics;
   const kpi = (value, label, title) => h('div', { class: 'kpi', title }, h('b', {}, value), h('span', {}, label));
   const stalls = m.data_stalls + m.cache_stalls;
+  const amat = [state.amat?.instruction, state.amat?.data];
   const parts = { useful: m.instructions_retired, ...m.cpi_stack };
+  const tiles = [
+    kpi(num(m.cycles), 'Ciclo'),
+    kpi(num(m.instructions_retired), 'Instrucciones', 'Instrucciones retiradas en WB'),
+    kpi(dec(m.cpi), 'CPI', 'Ciclos por instrucción'),
+    kpi(dec(m.ipc), 'IPC', 'Instrucciones por ciclo'),
+    kpi(num(stalls), 'Stalls', `Ciclos parados. Datos: ${m.data_stalls} (load-use: ${m.load_use_stalls}). Caché: ${m.cache_stalls}`),
+    kpi(num(m.flushes), 'Flushes', `Instrucciones anuladas en ${m.control_hazards} cambios de rumbo`),
+    kpi(pct(m.branch_accuracy), 'Acierto saltos', `${m.branch_mispredictions} fallos de predicción en ${m.branch_total} saltos condicionales`),
+    kpi(pct(state.l1i?.hit_rate), 'Aciertos L1I'),
+    kpi(pct(state.l1d?.hit_rate), 'Aciertos L1D'),
+    state.l2 && kpi(pct(state.l2.hit_rate), 'Aciertos L2'),
+    state.l2 && kpi(amat.map((x) => (x == null ? '–' : x.toLocaleString('es-ES', { maximumFractionDigits: 1 }))).join(' / '), 'AMAT I / D', 'Tiempo medio de acceso a memoria, en ciclos: instrucciones y datos'),
+    (state.l2 || m.traps_taken > 0) && kpi(num(m.traps_taken), 'Traps', 'Interrupciones y excepciones atendidas por el manejador'),
+  ].filter(Boolean);
+  while (tiles.length % 3) tiles.push(h('div', { class: 'kpi' }));
   const total = Object.values(parts).reduce((a, b) => a + b, 0);
   $('metrics').replaceChildren(
-    h('div', { class: 'kpis' },
-      kpi(num(m.cycles), 'Ciclo'),
-      kpi(num(m.instructions_retired), 'Instrucciones', 'Instrucciones retiradas en WB'),
-      kpi(dec(m.cpi), 'CPI', 'Ciclos por instrucción'),
-      kpi(dec(m.ipc), 'IPC', 'Instrucciones por ciclo'),
-      kpi(num(stalls), 'Stalls', `Ciclos parados. Datos: ${m.data_stalls} (load-use: ${m.load_use_stalls}). Caché: ${m.cache_stalls}`),
-      kpi(num(m.flushes), 'Flushes', `Instrucciones anuladas en ${m.control_hazards} cambios de rumbo`),
-      kpi(pct(m.branch_accuracy), 'Acierto saltos', `${m.branch_mispredictions} fallos de predicción en ${m.branch_total} saltos condicionales`),
-      kpi(pct(state.l1i?.hit_rate), 'Aciertos L1I'),
-      kpi(pct(state.l1d?.hit_rate), 'Aciertos L1D')),
+    h('div', { class: 'kpis' }, tiles),
     !state.pipeline ? '' : h('div', { class: 'stack' },
       h('div', { class: 'stack-bar', role: 'img', 'aria-label': 'Reparto de los ciclos' },
         STACK.map(([k, name]) => parts[k] > 0 && h('i', { class: `k-${k}`, title: `${name}: ${num(parts[k])} ciclos`, style: { width: `${(100 * parts[k]) / total}%` } }))),

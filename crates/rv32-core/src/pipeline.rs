@@ -352,6 +352,26 @@ impl Pipeline {
         in_mem || in_wb
     }
 
+    /// Con `id` recién salida de EX: ¿empezará MEM en el próximo tick, sin que la anule ni la
+    /// detenga nada anterior?
+    ///
+    /// El efecto de una instrucción de sistema o de una interrupción no se conoce hasta WB, el
+    /// mismo tick en el que `id` haría MEM, así que se prueba en una copia.
+    pub fn about_to_run(&self, id: u64) -> bool {
+        let is = |tag: &Tag| tag.id == id;
+        if !matches!(&self.ex_mem, Slot::Valid(m) if is(&m.tag)) {
+            // Si tampoco está en ID/EX ya ha pasado por MEM, en el mismo tick que un EBREAK.
+            return !matches!(&self.id_ex, Slot::Valid(e) if is(&e.tag));
+        }
+        let wfi = |w: &MemWb| w.instr.is_some_and(|i| i.op == Op::Wfi);
+        if matches!(&self.mem_wb, Slot::Valid(w) if wfi(w)) && self.arch.must_wait() {
+            return false;
+        }
+        let mut probe = self.clone();
+        probe.tick();
+        !probe.trap_redirect() && probe.arch.halt.is_none() && !probe.arch.ebreak
+    }
+
     fn will_fault(&self, m: &ExMem) -> bool {
         m.instr
             .filter(|i| i.op.access_width() > 0)
@@ -940,7 +960,14 @@ impl Pipeline {
                 continue;
             };
             match self.rows.iter_mut().rev().find(|r| r.tag.id == tag.id) {
-                Some(row) => row.cells.push(state),
+                Some(row) => {
+                    row.cells.push(state);
+                    // Una espera larga (WFI) no puede acumular celdas fuera de la ventana.
+                    if row.cells.len() as u64 >= 2 * GANTT_WINDOW {
+                        row.cells.drain(..GANTT_WINDOW as usize);
+                        row.start += GANTT_WINDOW;
+                    }
+                }
                 None => self.rows.push_back(Row {
                     tag,
                     start: cycle,

@@ -102,9 +102,11 @@ fn run_elf_and_human_output() {
 #[test]
 fn examples_can_be_listed_and_printed() {
     let list = cli(&["examples"]);
-    assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 6);
-    let one = cli(&["examples", "01_fibonacci"]);
-    assert_eq!(one.stdout, std::fs::read(example("01_fibonacci")).unwrap());
+    assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 10);
+    for id in ["01_fibonacci", "08_snake_64x64"] {
+        let one = cli(&["examples", id]);
+        assert_eq!(one.stdout, std::fs::read(example(id)).unwrap());
+    }
 }
 
 #[test]
@@ -172,4 +174,12 @@ fn server_stops_with_a_stuck_client() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn uart_output_is_shown() {
+    let src = "li t0, 0x40020000\nli t1, 72\nsw t1, 0(t0)\nli t1, 105\nsw t1, 0(t0)\n";
+    let out = cli(&["run", &temp("uart.s", src)]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("UART\nHi\n"), "{text}");
 }

@@ -9,6 +9,7 @@ const HEIGHT = 548;
 const CAUSE = {
   startup: 'llenándose', data: 'burbuja: datos', control: 'burbuja: salto',
   cache_i: 'burbuja: L1I', cache_d: 'burbuja: L1D',
+  trap: 'burbuja: trap', idle: 'burbuja: WFI',
 };
 const PREDICTORS = { always_not_taken: 'siempre no tomado', one_bit: '1 bit', two_bit_saturating: '2 bits', btb_two_bit: 'BTB + 2 bits' };
 
@@ -130,14 +131,16 @@ export class PipelineView {
       const alert = v.state && v.state !== st;
       const col = this.el(`col-${st}`);
       col.classList.toggle('on', works(st));
-      col.classList.toggle('alert', Boolean(alert));
+      const waits = v.state === 'WAIT';
+      col.classList.toggle('alert', Boolean(alert) && !waits);
       this.el(`pc-${st}`).textContent = v.pc == null ? '' : hex(v.pc);
       const label = this.el(`text-${st}`);
       label.textContent = v.text ? cut(v.text.replace(/0x([0-9a-f]{8}) <(.+)>/, '<$2>'), CHARS[i]) : (state.tick === 0 ? '' : CAUSE[v.bubble] ?? '');
       label.classList.toggle('empty', !v.text);
       const badge = this.el(`badge-${st}`);
       badge.style.display = alert ? '' : 'none';
-      badge.lastChild.textContent = alert ? v.state.replace('_', ' ') : '';
+      badge.classList.toggle('wait', waits);
+      badge.lastChild.textContent = waits ? 'WFI' : alert ? v.state.replace('_', ' ') : '';
     });
 
     const [lIf, lId, lEx] = p.latches ?? [];
@@ -219,10 +222,12 @@ export class PipelineView {
       out.push(note('s-FLUSH', p.data_stall.load_use ? 'STALL load-use: ' : 'STALL por riesgo RAW: ', code(reg(p.data_stall.reg)), ' aún no está disponible'));
     }
     if (p.redirect) {
-      out.push(p.redirect.stage === 'EX'
-        ? note('s-FLUSH', 'FLUSH: el salto resuelto en EX va a ', code(hex(p.redirect.target)))
+      out.push(p.redirect.stage === 'WB'
+        ? note('s-FLUSH', `${p.redirect.target === state.soc.m_csrs.mtvec ? 'TRAP: entra en el manejador' : 'MRET: vuelve'} en `, code(hex(p.redirect.target)))
+        : p.redirect.stage === 'EX' ? note('s-FLUSH', 'FLUSH: el salto resuelto en EX va a ', code(hex(p.redirect.target)))
         : note('s-ID', 'Salto predicho tomado en ID hacia ', code(hex(p.redirect.target))));
     }
+    if (p.stages.some((x) => x.state === 'WAIT')) out.push(note('s-WAIT', 'WFI: el procesador duerme hasta que llegue una interrupción'));
     const waiting = p.stages.find((x) => x.state === 'STALL_CACHE');
     if (waiting) out.push(note('s-FLUSH', waiting.stage === 'IF' ? 'IF espera a L1I' : 'Pipeline congelado: MEM espera a L1D'));
     return out;

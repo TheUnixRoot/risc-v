@@ -74,6 +74,11 @@ impl MachineCsrs {
         Some(INTERRUPT | code)
     }
 
+    /// ¿Podría aceptarse alguna interrupción si llegara ahora?
+    pub fn interruptible(&self) -> bool {
+        self.mie != 0 && self.mstatus & MSTATUS_MIE != 0
+    }
+
     /// Entra en el manejador guardando `pc` en `mepc`. Devuelve su dirección.
     pub fn enter(&mut self, pc: u32, cause: u32, tval: u32) -> u32 {
         self.mepc = pc;

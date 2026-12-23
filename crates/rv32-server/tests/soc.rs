@@ -240,3 +240,41 @@ async fn an_endless_wfi_does_not_hang_the_server() {
     let v = c.ok("/api/run-burst", json!({ "max_cycles": 100 })).await;
     assert!(v["instructions"].as_u64().unwrap() > 10);
 }
+
+#[tokio::test]
+async fn physical_controls_survive_loading_a_program() {
+    let c = Client::new();
+    c.ok("/api/soc/switches", json!({"state": 165})).await;
+    c.ok("/api/soc/input", json!({"state": 1})).await;
+    let v = c.asm("li t0, 0x40030000\nlw t1, 4(t0)").await;
+    assert_eq!(v["state"]["soc"]["switches"], 165);
+    assert_eq!(v["state"]["soc"]["buttons"], 1);
+    let v = c.ok("/api/run", json!({})).await;
+    assert_eq!(v["state"]["registers"][6], 165);
+}
+
+#[tokio::test]
+async fn input_errors_explain_the_expected_value() {
+    let c = Client::new();
+    c.asm("nop").await;
+    for (path, body, expected) in [
+        ("/api/soc/input", json!({"key": 300}), "carácter ASCII"),
+        ("/api/soc/input", json!({"key": "ab"}), "carácter ASCII"),
+        ("/api/soc/input", json!({"key": "ñ"}), "carácter ASCII"),
+        ("/api/soc/input", json!({"key": 0}), "carácter ASCII"),
+        (
+            "/api/soc/uart/send",
+            json!({"data": [1, 256]}),
+            "lista de bytes",
+        ),
+        (
+            "/api/soc/uart/send",
+            json!({"data": null}),
+            "lista de bytes",
+        ),
+    ] {
+        let (status, v) = c.post(path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(v["error"].as_str().unwrap().contains(expected), "{v}");
+    }
+}

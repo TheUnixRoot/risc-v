@@ -249,7 +249,8 @@ fn golden_examples_and_hazard_battery() {
     let mut configs = required_configs();
     assert_eq!(configs.len(), 6);
     configs.extend(l2_configs());
-    for e in examples::all() {
+    // Los del SoC no terminan: se comparan en tests/examples.rs.
+    for e in examples::all().into_iter().filter(|e| !e.soc) {
         assert_same(e.id, &asm(e.source), &configs);
     }
     for (name, src) in hazard_battery() {

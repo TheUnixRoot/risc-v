@@ -6,6 +6,7 @@ mod common;
 use common::run_single;
 use rv32_core::elf::load;
 use rv32_core::machine::Halt;
+use rv32_core::memory::SegmentKind;
 use rv32_core::program::ProgramKind;
 
 const PRIMES: &[u8] = include_bytes!("fixtures/primes.elf");
@@ -119,4 +120,55 @@ fn overlapping_symbol_names_do_not_multiply() {
     let p = load(&b).expect("los símbolos son solo informativos");
     let total: usize = p.symbols.keys().map(String::len).sum();
     assert!(!p.symbols.is_empty() && total < 20 << 20, "{total} bytes");
+}
+
+/// ELF mínimo con el código en `0x10000` y un segmento de datos vacío de una página en `data`.
+fn tiny(code: &[u32], data: u32) -> Vec<u8> {
+    let mut b = b"\x7fELF\x01\x01\x01".to_vec();
+    b.resize(16, 0);
+    let half = |b: &mut Vec<u8>, v: u16| b.extend(v.to_le_bytes());
+    let word = |b: &mut Vec<u8>, v: u32| b.extend(v.to_le_bytes());
+    half(&mut b, 2);
+    half(&mut b, 243);
+    [1, 0x1_0000, 52, 0, 0]
+        .into_iter()
+        .for_each(|v| word(&mut b, v));
+    [52, 32, 2, 0, 0, 0]
+        .into_iter()
+        .for_each(|v| half(&mut b, v));
+    let size = code.len() as u32 * 4;
+    [1, 0x1000, 0x1_0000, 0x1_0000, size, size, 5, 0x1000]
+        .into_iter()
+        .for_each(|v| word(&mut b, v));
+    [1, 0, data, data, 0, 0x1000, 6, 0x1000]
+        .into_iter()
+        .for_each(|v| word(&mut b, v));
+    b.resize(0x1000, 0);
+    code.iter().for_each(|w| word(&mut b, *w));
+    b
+}
+
+#[test]
+fn the_heap_never_hides_a_peripheral() {
+    // lui t0, 0x40030; addi t1, zero, 0xAA; sw t1, 0(t0); addi a7, zero, 10; ecall
+    let code = [
+        0x4003_02B7,
+        0x0AA0_0313,
+        0x0062_A023,
+        0x00A0_0893,
+        0x0000_0073,
+    ];
+    for (data, heap_end) in [
+        (0x3FF0_0000u32, 0x4000_0000u64),
+        (0x3000_0000, 0x3040_1000),
+        (0x01E0_0000, 0x0200_0000),
+        (0x3FFF_F000, 0x4000_0000),
+    ] {
+        let p = load(&tiny(&code, data)).expect("ELF válido");
+        let heap = p.segments.iter().find(|s| s.kind == SegmentKind::Heap);
+        assert_eq!(heap.map_or(p.heap_start as u64, |h| h.end()), heap_end);
+        let m = run_single(&p);
+        assert_eq!(m.arch.halt, Some(Halt::Exit { code: 0 }));
+        assert_eq!(m.arch.sys.soc.leds(), 0xAA, "{data:#x}");
+    }
 }

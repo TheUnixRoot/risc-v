@@ -176,7 +176,10 @@ async fn apply(
 
 /// Código ASCII como número, o carácter como cadena.
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "key debe ser un carácter ASCII o su código, de 1 a 127"
+)]
 enum Key {
     Code(u8),
     Char(char),
@@ -204,13 +207,14 @@ pub async fn input(current: Current, body: Body<InputRequest>) -> Result<Respons
     let key = match req.key {
         None => None,
         Some(Key::Code(c)) => Some(c),
-        Some(Key::Char(c)) => Some(
-            u8::try_from(c)
-                .ok()
-                .filter(u8::is_ascii)
-                .ok_or_else(|| ApiError::bad_request("key debe ser un carácter ASCII"))?,
-        ),
+        Some(Key::Char(c)) => Some(u8::try_from(c).unwrap_or(u8::MAX)),
     };
+    // El 0 significa «no hay tecla» en INPUT_LAST_KEY.
+    if key.is_some_and(|k| k == 0 || !k.is_ascii()) {
+        return Err(ApiError::bad_request(
+            "key debe ser un carácter ASCII o su código, de 1 a 127",
+        ));
+    }
     apply(current, move |soc| {
         let pressed = req.state.map_or(0, |m| m & !soc.buttons());
         if let Some(m) = req.state {
@@ -232,7 +236,10 @@ pub async fn input(current: Current, body: Body<InputRequest>) -> Result<Respons
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "data debe ser un texto o una lista de bytes, de 0 a 255"
+)]
 enum UartData {
     Text(String),
     Bytes(Vec<u8>),

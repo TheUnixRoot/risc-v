@@ -5,7 +5,7 @@ mod common;
 
 use common::asm;
 use rv32_core::cache::MemorySystem;
-use rv32_core::config::{CacheConfig, L2Config, Replacement, SimConfig, WritePolicy};
+use rv32_core::config::{CacheConfig, L2Config, Mode, Replacement, SimConfig, WritePolicy};
 use rv32_core::memory::{Memory, Segment, SegmentKind};
 use rv32_core::simulator::{Simulator, StopReason};
 
@@ -257,4 +257,27 @@ fn l2_configuration() {
     v.as_object_mut().unwrap().remove("l2");
     let c: SimConfig = serde_json::from_value(v).unwrap();
     assert_eq!(c, SimConfig::default());
+}
+
+#[test]
+fn amat_counts_every_l2_lookup_of_a_long_l1_line() {
+    let cfg = SimConfig {
+        mode: Mode::Single,
+        l1d: CacheConfig {
+            line_size_bytes: 64,
+            ..l1(1)
+        },
+        l2: l2(512, 4),
+        ..Default::default()
+    };
+    // 32 lecturas en líneas distintas: cada fallo hace 16 consultas a L2 y todas van a RAM.
+    let src = ".data\nv: .space 2048\n.text\nla s0, v\nli s1, 32\n\
+        b: lw t0, 0(s0)\naddi s0, s0, 64\naddi s1, s1, -1\nbnez s1, b";
+    let mut s = Simulator::new(asm(src), cfg).unwrap();
+    s.run(1_000_000);
+    let v = s.view();
+    // Las instrucciones también usan L2, así que la media por consulta es la medida.
+    let lookup = v.l2.unwrap().amat_cycles.unwrap();
+    assert!((v.amat.data.unwrap() - (1.0 + 16.0 * lookup)).abs() < 1e-9);
+    assert_eq!(s.metrics().dcache_stalls, 32 * 16 * 23);
 }

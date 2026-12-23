@@ -71,4 +71,9 @@ export const api = {
   run: (max) => post('/run', { max_cycles: max }),
   reset: () => post('/reset'),
   breakpoints: (pcs) => post('/breakpoints', { pcs }),
+  burst: (max, since) => post('/run-burst', { max_cycles: max, fast_mode: true, stop_on_frame_commit: true, since }),
+  screen: (since) => get(`/soc/framebuffer${since ? `?since=${since}` : ''}`),
+  buttons: (state) => post('/soc/input', { state }),
+  switches: (state) => post('/soc/switches', { state }),
+  uart: (text) => post('/soc/uart/send', { text }),
 };

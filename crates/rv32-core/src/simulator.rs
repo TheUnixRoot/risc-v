@@ -218,13 +218,20 @@ impl Simulator {
     /// Como [`Simulator::run`], con más control. `keep_going` se consulta de vez en cuando; si
     /// devuelve `false`, la ráfaga termina antes de tiempo con [`StopReason::MaxCycles`].
     pub fn run_burst(&mut self, burst: &Burst, keep_going: impl FnMut() -> bool) -> StopReason {
-        if !burst.fast {
+        if !burst.fast || burst.max_cycles == 0 || self.halt().is_some() {
             return self.run_loop(burst, keep_going);
         }
+        // Parar sin haber avanzado no debe borrar el pasado.
+        if let Some(pc) = self.ready_breakpoint() {
+            return StopReason::Breakpoint { pc };
+        }
+        let before = self.tick;
         self.set_gantt(false);
         let stop = self.run_loop(burst, keep_going);
         self.set_gantt(true);
-        self.history.restart(self.tick, &self.engine);
+        if self.tick != before {
+            self.history.restart(self.tick, &self.engine);
+        }
         stop
     }
 
@@ -254,7 +261,6 @@ impl Simulator {
             if self.arch().cycle - start >= max_cycles {
                 return StopReason::MaxCycles;
             }
-            until_check -= 1;
             if until_check == 0 {
                 if !keep_going() {
                     return StopReason::MaxCycles;
@@ -262,14 +268,19 @@ impl Simulator {
                 until_check = BURST_CHECK;
             }
             let frames = self.arch().sys.soc.frames();
+            let printed = self.arch().console.requested();
             self.engine.tick();
+            // Imprimir una cadena larga cuesta como muchos ciclos.
+            let extra = (self.arch().console.requested() - printed) / 64;
+            until_check = until_check.saturating_sub(1 + extra);
             self.tick += 1;
             if !burst.fast {
                 self.history.record(self.tick, &self.engine);
             }
             match &self.engine {
                 Engine::Single(m) => {
-                    if m.arch.halt.is_none() && self.breakpoints.contains(&m.pc) {
+                    if m.arch.halt.is_none() && !m.is_waiting() && self.breakpoints.contains(&m.pc)
+                    {
                         self.pending.push_back((0, m.pc));
                     }
                 }
@@ -295,7 +306,10 @@ impl Simulator {
     fn ready_breakpoint(&mut self) -> Option<u32> {
         let &(id, pc) = self.pending.front()?;
         if let Engine::Pipeline(m) = &self.engine {
-            if m.may_stop_before(id) {
+            // Normalmente se detiene al terminar ID. Si algo anterior todavía puede anular la
+            // instrucción, se espera hasta el último momento antes de MEM.
+            let doubtful = m.may_stop_before(id) || m.arch.csrs.interruptible();
+            if doubtful && !m.about_to_run(id) {
                 return None;
             }
         }

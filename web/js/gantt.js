@@ -5,9 +5,9 @@ const CELL = 38;
 const LABEL = 268;
 const NAMES = {
   STALL_DATA: 'parada por riesgo de datos', STALL_CACHE: 'parada por fallo de caché', FLUSH: 'anulada',
-  IF: 'búsqueda', ID: 'decodificación', EX: 'ejecución', MEM: 'memoria', WB: 'escritura en registro',
+  IF: 'búsqueda', ID: 'decodificación', EX: 'ejecución', MEM: 'memoria', WB: 'escritura en registro', WAIT: 'WFI: espera una interrupción',
 };
-const LETTER = { STALL_DATA: 'ST', STALL_CACHE: 'ST$', FLUSH: '✕' };
+const LETTER = { STALL_DATA: 'ST', STALL_CACHE: 'ST$', FLUSH: '✕', WAIT: 'WFI' };
 
 export class GanttView {
   constructor(root) {
@@ -17,7 +17,7 @@ export class GanttView {
     root.append(
       h('div', { class: 'gantt-bar' },
         ['IF', 'ID', 'EX', 'MEM', 'WB'].map((st) => key(st)),
-        key('STALL_DATA', 'riesgo de datos'), key('STALL_CACHE', 'caché'), key('FLUSH', 'anulada'),
+        key('STALL_DATA', 'riesgo de datos'), key('STALL_CACHE', 'caché'), key('FLUSH', 'anulada'), key('WAIT', 'espera'),
         h('label', {}, this.follow, 'Seguir el ciclo actual')),
       this.box);
   }

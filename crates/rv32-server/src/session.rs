@@ -49,7 +49,15 @@ impl Session {
 
     /// Carga otro programa conservando la configuración del hardware.
     pub fn load(&mut self, name: String, program: Program, cfg: SimConfig) -> Result<(), String> {
-        self.sim = Simulator::new(program, cfg)?;
+        let mut sim = Simulator::new(program, cfg)?;
+        // Los mandos son físicos: cambiar de programa no los mueve.
+        let soc = &self.sim.arch().sys.soc;
+        let (switches, buttons) = (soc.switches(), soc.buttons());
+        sim.with_soc(|soc| {
+            soc.set_switches(switches);
+            soc.set_buttons(buttons);
+        });
+        self.sim = sim;
         self.program_id = NEXT_PROGRAM.fetch_add(1, Ordering::Relaxed);
         self.name = name;
         Ok(())

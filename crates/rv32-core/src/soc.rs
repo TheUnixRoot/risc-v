@@ -64,6 +64,11 @@ const WINDOW_BITS: u32 = 16;
 /// Ventana de cada periférico, identificada por los 16 bits altos de la dirección.
 const WINDOWS: [u32; 6] = [0x0200, 0x4000, 0x4001, 0x4002, 0x4003, 0x4004];
 
+/// Dirección en la que empieza cada ventana de periférico.
+pub fn window_bases() -> impl Iterator<Item = u32> {
+    WINDOWS.iter().map(|w| w << WINDOW_BITS)
+}
+
 type Pixels = [u32; FB_PIXELS];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

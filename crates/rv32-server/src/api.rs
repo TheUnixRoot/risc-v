@@ -15,7 +15,7 @@ use rv32_core::assembler::{assemble, AsmError};
 use rv32_core::config::SimConfig;
 use rv32_core::memory::Segment;
 use rv32_core::program::{ListingEntry, ProgramKind};
-use rv32_core::simulator::{StateView, StopReason};
+use rv32_core::simulator::{Burst, StateView, StopReason};
 use rv32_core::{elf, examples};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ pub const MAX_CYCLES_PER_REQUEST: u64 = 100_000;
 /// enormes sin parar; la respuesta indica entonces menos pasos de los pedidos.
 pub(crate) const MAX_RUN_TIME: Duration = Duration::from_secs(2);
 /// Cada cuántos ciclos se comprueba [`MAX_RUN_TIME`].
-const RUN_SLICE: u64 = 500;
+const RUN_SLICE: u64 = 50;
 /// Tamaño máximo de una petición (los ELF son lo más grande que se sube).
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_SOURCE: usize = 1024 * 1024;
@@ -636,15 +636,13 @@ async fn run(current: Current, body: Body<RunRequest>) -> Result<Response, ApiEr
     current
         .with(move |s| {
             let before = s.sim.tick_count();
-            let start = (Instant::now(), s.sim.arch().cycle);
-            let stop = loop {
-                let left = max.saturating_sub(s.sim.arch().cycle - start.1);
-                let stop = s.sim.run(left.min(RUN_SLICE));
-                let last = left <= RUN_SLICE || start.0.elapsed() >= MAX_RUN_TIME;
-                if last || !matches!(stop, StopReason::MaxCycles) {
-                    break stop;
-                }
+            let start = Instant::now();
+            let burst = Burst {
+                max_cycles: max,
+                fast: false,
+                stop_on_frame_commit: false,
             };
+            let stop = s.sim.run_burst(&burst, || start.elapsed() < MAX_RUN_TIME);
             moved(s, s.sim.tick_count() - before, Some(stop))
         })
         .await

@@ -276,7 +276,11 @@ fn build(
         .unwrap_or(0)
         .next_multiple_of(4096);
     let limit = if after_data <= stack.base as u64 {
-        stack.base as u64
+        // El heap no debe tapar los periféricos que queden por encima.
+        crate::soc::window_bases()
+            .map(u64::from)
+            .filter(|w| *w >= after_data)
+            .fold(stack.base as u64, u64::min)
     } else {
         u32::MAX as u64
     };

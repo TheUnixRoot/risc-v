@@ -561,7 +561,11 @@ impl MemorySystem {
                 None => 1.0,
             };
             let next = match (l2, l1) {
-                (Some(l2), _) if miss > 0.0 => l2.amat()?,
+                (Some(l2), _) if miss > 0.0 => {
+                    // Rellenar una línea de L1 mayor que las de L2 exige varias consultas.
+                    let line = l1.map_or(1, |c| c.cfg.line_size_bytes);
+                    l2.amat()? * line.div_ceil(l2.cfg.line_size_bytes) as f64
+                }
                 (None, Some(c)) => c.cfg.miss_penalty_cycles as f64,
                 _ => 0.0,
             };

@@ -41,6 +41,11 @@ impl SingleCycle {
         }
     }
 
+    /// Hay una `WFI` empezada, a la espera de una interrupción.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting
+    }
+
     /// Ejecuta una instrucción completa, o un ciclo de espera de `WFI`. No hace nada si el
     /// programa ha terminado.
     ///
